@@ -1,6 +1,8 @@
 # FAP GPA Calculator
 
-A Chrome extension that calculates credit-weighted GPA directly on the FAP transcript page of FPT University. Used by 180+ students.
+A Chrome extension that calculates credit-weighted GPA directly on the FAP transcript page of FPT University.
+
+**[Install from the Chrome Web Store](https://chromewebstore.google.com/detail/fap-gpa-calculator/caokkppffcgnaajgapeoghiagneombhj)**
 
 ![Screenshot](store/screenshot-1280x800.png)
 
