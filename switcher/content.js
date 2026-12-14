@@ -256,10 +256,19 @@
     const defaultFlagged = terms.find((t) => t.isDefault);
     if (defaultFlagged) return defaultFlagged;
 
-    const spring2027 = terms.find((t) => /Spring\s*2027/i.test(String(t.label)));
-    if (spring2027) return spring2027;
-
     return terms[terms.length - 1];
+  }
+
+  function termKey(label) {
+    return String(label || "").match(/(?:Spring|Summer|Fall|Winter)\s*\d{4}\b/i)?.[0]
+      .replace(/\s/g, "").toLowerCase();
+  }
+
+  function termUrl(endpoint, subjectId) {
+    const url = new URL(endpoint, location.origin);
+    if (state.selectedTermId) url.searchParams.set("termId", state.selectedTermId);
+    if (subjectId) url.searchParams.set("subjectId", subjectId);
+    return url.href;
   }
 
   function getSubjectAccent(index) {
@@ -317,7 +326,7 @@
 
       const rawTerms = await fetchJsonSameOrigin(endpoints.terms);
       if (isStale()) return;
-      const terms = Array.isArray(rawTerms) ? rawTerms : [];
+      const terms = Array.isArray(rawTerms) ? rawTerms.filter(t => String(t?.value ?? "").trim()) : [];
       state.terms = terms;
 
       if (!state.selectedTermId || !terms.some((t) => String(t.value) === state.selectedTermId)) {
@@ -332,7 +341,7 @@
       const termId = state.selectedTermId;
       const termLabel = state.selectedTermLabel;
 
-      const rawSubjects = await fetchJsonSameOrigin(endpoints.subjects);
+      const rawSubjects = await fetchJsonSameOrigin(termUrl(endpoints.subjects));
       if (isStale()) return;
       const subjectsList = (Array.isArray(rawSubjects) ? rawSubjects : []).map((s, idx) => {
         const subjectId = String(s.value || "");
@@ -358,16 +367,14 @@
       const termKnownMap = state.knownCoursesByTerm[termCacheKey];
 
       const perSubjectEntries = await mapWithConcurrency(subjectsList, 3, async (subj) => {
-        const url = `${endpoints.openCourses}?subjectId=${encodeURIComponent(subj.subjectId)}`;
+        const url = termUrl(endpoints.openCourses, subj.subjectId);
         const rawCourses = await fetchJsonSameOrigin(url);
         const openList = Array.isArray(rawCourses) ? rawCourses : [];
 
+        const selectedTerm = termKey(termLabel);
         const filteredOpen = openList.filter((item) => {
-          if (!termLabel) return true;
-          const lbl = String(item.label || "");
-          const termSuffixMatch = lbl.match(/[—–-]\s*((?:Spring|Summer|Fall|Winter)\d{4})\b/i);
-          if (!termSuffixMatch) return true;
-          return termSuffixMatch[1].toLowerCase() === termLabel.toLowerCase();
+          const courseTerm = termKey(item.label);
+          return !selectedTerm || !courseTerm || courseTerm === selectedTerm;
         });
 
         if (!termKnownMap[subj.subjectId]) {
@@ -477,7 +484,7 @@
     let posted = false;
     try {
       const endpoints = resolveEndpointsFromDom(document);
-      const checkUrl = `${endpoints.openCourses}?subjectId=${encodeURIComponent(entry.subjectId)}`;
+      const checkUrl = termUrl(endpoints.openCourses, entry.subjectId);
       const liveOpenCourses = await fetchJsonSameOrigin(checkUrl);
       const liveList = Array.isArray(liveOpenCourses) ? liveOpenCourses : [];
 
@@ -645,6 +652,26 @@
     return el;
   }
 
+  function icon(name) {
+    const paths = {
+      swap: "M3 8h17l-5-5M21 16H4l5 5",
+      refresh: "M21 4v6h-6M20 10a8.5 8.5 0 1 0 0 6",
+      settings: "M3 7h4m5 0h9M3 17h9m5 0h4M7 7a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0M12 17a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0",
+      close: "M6 6l12 12M18 6 6 18",
+      calendar: "M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2M3 10h18M8 3v4m8-4v4M8 15h2m4 0h2",
+      search: "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6",
+      arrow: "M4 12h16m-6-6 6 6-6 6",
+      time: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2"
+    };
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(svg.namespaceURI, "path");
+    path.setAttribute("d", paths[name]);
+    svg.append(path);
+    return svg;
+  }
+
   function activeSubject() {
     return state.subjects.find((s) => s.subjectId === state.activeSubjectId) || null;
   }
@@ -712,6 +739,7 @@
 
   function selectSubject(id) {
     state.activeSubjectId = id;
+    ui.list.scrollTop = 0;
     state.selectedKey = null;
     state.confirmKey = null;
     state.filters.cell = null;
@@ -814,13 +842,19 @@
     style.textContent = globalThis.FapSwitcherStyles;
 
     ui = {};
-    ui.launcher = h("button", { type: "button", class: "launcher", onclick: openPanel }, "Đổi lớp");
+    ui.launcher = h("button", { type: "button", class: "launcher", onclick: openPanel }, icon("swap"), "Đổi lớp");
 
     ui.term = h("select", {
       class: "field",
       "aria-label": "Học kỳ",
       onchange: (e) => {
         state.selectedTermId = e.target.value;
+        state.selectedTermLabel = e.target.selectedOptions[0].textContent;
+        state.subjects = [];
+        state.notice = null;
+        state.scanError = "";
+        state.filters.query = ui.search.value = "";
+        ui.list.scrollTop = 0;
         // Old classes must not stay clickable under the new term.
         state.courseEntries = [];
         state.lastScanTime = null;
@@ -834,13 +868,13 @@
     ui.updated = h("span", { class: "updated", role: "status" });
     ui.reload = h(
       "button",
-      { type: "button", class: "btn", onclick: () => scanAllTransferableClasses() },
-      "Tải lại"
+      { type: "button", class: "btn", title: "Tải lại", "aria-label": "Tải lại", onclick: () => scanAllTransferableClasses() },
+      icon("refresh"), h("span", {}, "Tải lại")
     );
     ui.settingsBtn = h(
       "button",
-      { type: "button", class: "btn", "aria-expanded": "false", onclick: () => toggleSettings() },
-      "Tùy chọn"
+      { type: "button", class: "btn", title: "Tùy chọn", "aria-label": "Tùy chọn", "aria-expanded": "false", onclick: () => toggleSettings() },
+      icon("settings"), h("span", {}, "Tùy chọn")
     );
     ui.settings = h("div", { class: "settings", hidden: true });
 
@@ -855,8 +889,9 @@
       "aria-label": "Tìm lớp",
       oninput: (e) => {
         state.filters.query = e.target.value;
-        renderWeek();
+        state.hoverKey = null;
         renderOptions();
+        renderWeek();
       }
     });
     ui.filters = h("div", { class: "filters" });
@@ -868,12 +903,12 @@
       h(
         "header",
         { class: "top" },
-        h("h2", {}, "Đổi lớp"),
+        h("h2", {}, icon("swap"), "Đổi lớp"),
         ui.term,
         ui.updated,
         ui.reload,
         ui.settingsBtn,
-        h("button", { type: "button", class: "btn", onclick: closePanel }, "Đóng"),
+        h("button", { type: "button", class: "btn close", title: "Đóng", "aria-label": "Đóng", onclick: closePanel }, icon("close")),
         ui.settings
       ),
       ui.notices,
@@ -886,7 +921,7 @@
           "section",
           { class: "options", "aria-label": "Lớp có thể chuyển" },
           ui.optionsHead,
-          h("div", { class: "options-search" }, ui.search),
+          h("div", { class: "options-search" }, icon("search"), ui.search),
           ui.filters,
           ui.list
         )
@@ -1001,6 +1036,7 @@
   function render() {
     ensureUi();
     if (!state.isOpen) return;
+    state.hoverKey = null;
 
     const focused = shadowRoot.activeElement;
     const focusKey = focused ? focused.dataset.fk : null;
@@ -1032,12 +1068,16 @@
     if (ui.term.dataset.signature !== signature) {
       ui.term.dataset.signature = signature;
       ui.term.replaceChildren(
+        ...(window.HTMLSelectedContentElement
+          ? [h("button", { type: "button" }, h("selectedcontent"))]
+          : []),
         ...(state.terms.length > 0
           ? state.terms.map((t) => h("option", { value: String(t.value) }, String(t.label)))
           : [h("option", { value: "" }, "Học kỳ")])
       );
     }
-    ui.term.value = state.selectedTermId;
+    if (ui.term.value !== state.selectedTermId) ui.term.value = state.selectedTermId;
+    ui.term.title = state.selectedTermLabel || "Học kỳ";
     ui.term.disabled = state.isSubmitting || state.terms.length === 0;
     ui.reload.disabled = state.isScanning || state.isSubmitting;
 
@@ -1090,7 +1130,7 @@
         code: subj.subjectCode,
         name: subjectName(subj),
         color: subj.accent,
-        side: state.lastScanTime ? `${open.length} lớp còn chỗ` : "",
+        side: state.lastScanTime ? `${open.length} lớp` : "",
         pending: open.some(isPending),
         onPick: () => selectSubject(subj.subjectId)
       });
@@ -1117,24 +1157,23 @@
           code: "Giờ bận khác",
           name: "Đi làm, môn không có trong danh sách",
           color: "var(--ink-soft)",
-          emptyText: "Chưa đánh dấu giờ nào",
           onPick: () => startDraft(BUSY_ID, BUSY_CODE)
         })
       );
     }
 
     ui.subjects.replaceChildren(
-      h("p", { class: "area-title" }, "Môn của bạn"),
+      h("h3", { class: "area-title" }, "Môn học", h("span", {}, state.subjects.length)),
       h("div", { class: "subject-list" }, rows)
     );
   }
 
-  function subjectRow({ id, code, name, color, side, pending, emptyText, onPick }) {
+  function subjectRow({ id, code, name, color, side, pending, onPick }) {
     const mine = myClasses()[id];
     const isOn = state.draft ? state.draft.id === id : state.activeSubjectId === id;
     const canSwitch = state.subjects.some((s) => s.subjectId === id);
 
-    let now = emptyText || "Chưa đặt lịch hiện tại";
+    let now = "Chưa đặt lịch hiện tại";
     if (mine) {
       const when = Core.formatSessionsSummary(mine.sessions);
       now = mine.label ? `${mine.label}: ${when}` : when;
@@ -1159,10 +1198,10 @@
           { class: "subject-head" },
           h("span", { class: "swatch" }),
           h("span", { class: "subject-code" }, code),
-          side && h("span", { class: "subject-open" }, side)
+          side && h("span", { class: "subject-open", title: side + " còn chỗ" }, side)
         ),
         h("span", { class: "subject-name" }, name),
-        h("span", { class: `subject-now${mine ? "" : " none"}` }, now)
+        (mine || (!isOn && canSwitch)) && h("span", { class: `subject-now${mine ? "" : " none"}` }, now)
       ),
       canSwitch &&
         isOn &&
@@ -1175,7 +1214,7 @@
             "data-fk": `edit-${id}`,
             onclick: () => startDraft(id, code)
           },
-          mine ? "Sửa lịch hiện tại" : "Đặt lịch hiện tại"
+          icon("calendar"), mine ? "Sửa lịch hiện tại" : "Thêm lịch hiện tại"
         )
     );
   }
@@ -1303,9 +1342,10 @@
       )
     );
 
+    const scrollLeft = ui.week.querySelector(".calendar")?.scrollLeft || 0;
     ui.week.replaceChildren(
       draft ? draftHead(draft) : weekHead(subj, preview),
-      h(
+      h("div", { class: "calendar" }, h(
         "table",
         {},
         h(
@@ -1314,23 +1354,27 @@
           h(
             "tr",
             {},
-            h("th", { class: "slot-col" }, ""),
-            axes.days.map((d) => h("th", { scope: "col" }, d))
+            h("th", { class: "slot-col" }, icon("time")),
+            axes.days.map((d) => h("th", { scope: "col" }, d.replace(/^T(\d)$/, "Thứ $1")))
           )
         ),
         h("tbody", {}, bodyRows)
-      )
+      ))
     );
+    if (scrollLeft) ui.week.querySelector(".calendar").scrollLeft = scrollLeft;
   }
 
   function weekHead(subj, preview) {
-    let hint = "Bấm số lớp trong một ô để chỉ xem các lớp học vào giờ đó.";
-    let button = null;
-    if (preview) {
-      hint = `Đang xem thử ${preview.subjectCode} lớp ${preview.classShortName}.`;
-    } else if (subj && !myClasses()[subj.subjectId]) {
-      hint = `Đặt lịch ${subj.subjectCode} bạn đang học để thấy lịch cũ và mới cạnh nhau, và để các môn khác biết giờ nào bị trùng.`;
-      button = h(
+    const hint = preview
+      ? `Xem thử · ${preview.subjectCode} · ${preview.classShortName}`
+      : subj && !myClasses()[subj.subjectId]
+        ? `Thêm lịch ${subj.subjectCode} để so sánh với lớp mới.`
+        : "Chọn số lớp trong ô để lọc theo giờ học.";
+    return h(
+      "div",
+      { class: "week-head" },
+      h("div", {}, h("h3", {}, "Lịch học trong tuần"), h("p", { class: preview ? "preview" : "" }, hint)),
+      subj && !myClasses()[subj.subjectId] && h(
         "button",
         {
           type: "button",
@@ -1338,15 +1382,8 @@
           "data-fk": "week-edit",
           onclick: () => startDraft(subj.subjectId, subj.subjectCode)
         },
-        "Đặt lịch hiện tại"
-      );
-    }
-    return h(
-      "div",
-      { class: "week-head" },
-      h("h3", {}, "Tuần của bạn"),
-      h("p", {}, hint),
-      button
+        icon("calendar"), "Thêm lịch hiện tại"
+      )
     );
   }
 
@@ -1386,8 +1423,6 @@
     const subj = activeSubject();
     const all = optionsForActiveSubject();
     const shown = all.filter((o) => Core.matchesFilters(o, state.filters));
-    state.hoverKey = null;
-
     ui.optionsHead.replaceChildren(
       h("h3", {}, subj ? `Lớp ${subj.subjectCode}` : "Chọn lớp"),
       all.length > 0 &&
@@ -1545,7 +1580,7 @@
     // Counting days only means something once every other subject has its hours set.
     const mineById = myClasses();
     if (state.subjects.some((s) => s.subjectId !== entry.subjectId && !mineById[s.subjectId])) {
-      return ["", "Không trùng các lịch đã đặt"];
+      return ["good", "Không trùng lịch đã nhập"];
     }
 
     let text = `Không trùng lịch, đến trường ${studyDays} ngày/tuần`;
@@ -1554,7 +1589,7 @@
       if (studyDays < today) return ["good", `${text} (bớt ${today - studyDays})`];
       if (studyDays > today) text += ` (thêm ${studyDays - today})`;
     }
-    return ["", text];
+    return ["good", text];
   }
 
   function optionCard(option) {
@@ -1588,7 +1623,7 @@
           entry.classShortName,
           entry.isFull && h("small", {}, "Đã đầy")
         ),
-        h("span", {}, Core.formatSessionsSummary(entry.sessions)),
+        h("span", { class: "session-summary" }, Core.formatSessionsSummary(entry.sessions)),
         note && h("span", { class: `option-note ${note[0]}` }, note[1])
       ),
       !confirming &&
@@ -1602,13 +1637,13 @@
             disabled: state.isScanning || state.isSubmitting || Boolean(state.draft),
             onclick: () => requestTransfer(option)
           },
-          actionText
+          actionText, !sending && icon("arrow")
         ),
       confirming ? confirmBox(option) : selected && detailBox(entry)
     );
 
     card.addEventListener("pointerenter", (e) => {
-      if (e.pointerType !== "mouse" || state.draft || state.hoverKey === key) return;
+      if (e.pointerType !== "mouse" || state.draft || state.confirmKey || state.hoverKey === key) return;
       state.hoverKey = key;
       renderWeek();
     });
@@ -1631,14 +1666,10 @@
           h(
             "li",
             {},
-            [
-              `${s.day} slot ${s.slot}`,
-              Core.formatTime(s.time),
-              s.room && `phòng ${s.room}`,
-              s.lecturer && `GV ${s.lecturer}`
-            ]
-              .filter(Boolean)
-              .join(", ")
+            h("b", {}, [`${s.day} · Slot ${s.slot}`, Core.formatTime(s.time)].filter(Boolean).join(" · ")),
+            (s.room || s.lecturer) && h("span", {},
+              [s.room && `Phòng ${s.room}`, s.lecturer && `GV ${s.lecturer}`].filter(Boolean).join(" · ")
+            )
           )
         )
       ),

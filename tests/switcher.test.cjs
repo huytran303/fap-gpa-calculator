@@ -44,8 +44,9 @@ for (const full of [false, true]) {
       if (path.includes("/Create")) return new Response(
         '<form id="test-create-app-form"><input name="__RequestVerificationToken" value="token"><input name="Mssv" value="student"></form>'
       );
-      if (path.includes("Terms")) return Response.json([{value:"term",label:"Spring2027"}]);
+      if (path.includes("Terms")) return Response.json([{value:"",label:"Chọn kỳ"}, {value:"fall",label:"Fall 2026"}, {value:"term",label:"Spring 2027"}]);
       if (path.includes("PlacedSubjects")) return Response.json([{value:"subject",label:"PRF192 - Programming"}]);
+      assert.ok(["term", "fall"].includes(url.searchParams.get("termId")));
       checks++;
       return Response.json(full && checks > 1 ? [] : [
         {value:"course", label:"SE1234 - Spring2027", description:"Monday: Slot: 2"},
@@ -70,6 +71,14 @@ for (const full of [false, true]) {
       assert.deepEqual(JSON.parse(posts[0].get("FormData")), {termId:"term",subjectId:"subject",courseId:"course"});
       assert.equal(posts[0].get("__RequestVerificationToken"), "token");
       assert.match(panel.querySelector("dialog").textContent, /Đã gửi đơn/);
+      const term = panel.querySelector('select[aria-label="Học kỳ"]');
+      assert.equal(term.options.length, 2);
+      term.value = "fall";
+      term.dispatchEvent(new w.Event("change"));
+      await tick();
+      assert.equal(term.value, "fall");
+      assert.equal(panel.querySelectorAll(".option-main").length, 1);
+      assert.match(panel.querySelector(".option-main").textContent, /SE9999/);
     }
   });
 }
