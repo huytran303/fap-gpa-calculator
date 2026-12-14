@@ -6,7 +6,7 @@ const manifest = require("../manifest.json");
 
 for (const full of [false, true]) {
   test(full ? "No submission if the last seat disappears" : "Confirm a transfer from the integrated FAP panel", async t => {
-    const dom = new JSDOM("<body></body>", {
+    const dom = new JSDOM('<select data-field-name="termId"><option value="fall">Fall 2026</option></select>', {
       runScripts: "outside-only", url: "https://fap.fpt.edu.vn/Report/Transcript"
     });
     const w = dom.window;
@@ -44,12 +44,20 @@ for (const full of [false, true]) {
       if (path.includes("/Create")) return new Response(
         '<form id="test-create-app-form"><input name="__RequestVerificationToken" value="token"><input name="Mssv" value="student"></form>'
       );
-      if (path.includes("Terms")) return Response.json([{value:"",label:"Chọn kỳ"}, {value:"fall",label:"Fall 2026"}, {value:"term",label:"Spring 2027"}]);
+      if (path.includes("Terms")) {
+        const terms = [
+          {value:"term", label:"Fall 2027"},
+          {value:"summer", label:"Summer2027"},
+          {value:"spring", label:"Spring 2027"},
+          {value:"fall", label:"Fall 2026", isDefault:true}
+        ];
+        return Response.json([{value:"", label:"Chọn kỳ"}, ...(full ? terms.reverse() : terms)]);
+      }
       if (path.includes("PlacedSubjects")) return Response.json([{value:"subject",label:"PRF192 - Programming"}]);
       assert.ok(["term", "fall"].includes(url.searchParams.get("termId")));
       checks++;
       return Response.json(full && checks > 1 ? [] : [
-        {value:"course", label:"SE1234 - Spring2027", description:"Monday: Slot: 2"},
+        {value:"course", label:"SE1234 - Fall2027", description:"Monday: Slot: 2"},
         {value:"old", label:"SE9999 - Fall2026", description:"Tuesday: Slot: 3"}
       ]);
     };
@@ -60,6 +68,8 @@ for (const full of [false, true]) {
     toggle({type:"FAP_SWITCHER_TOGGLE"}, {}, () => {});
     await tick();
     assert.equal(panel.querySelectorAll(".option-main").length, 1, panel.querySelector("dialog").textContent);
+    const term = panel.querySelector('select[aria-label="Học kỳ"]');
+    assert.equal(term.value, "term", "Choose the latest year and season regardless of FAP defaults and order");
     assert.match(panel.querySelector(".option-main").textContent, /T2 slot 2/);
     panel.querySelector('[data-fk^="go-"]').click();
     assert.equal(posts.length, 0);
@@ -71,8 +81,7 @@ for (const full of [false, true]) {
       assert.deepEqual(JSON.parse(posts[0].get("FormData")), {termId:"term",subjectId:"subject",courseId:"course"});
       assert.equal(posts[0].get("__RequestVerificationToken"), "token");
       assert.match(panel.querySelector("dialog").textContent, /Đã gửi đơn/);
-      const term = panel.querySelector('select[aria-label="Học kỳ"]');
-      assert.equal(term.options.length, 2);
+      assert.equal(term.options.length, 4);
       term.value = "fall";
       term.dispatchEvent(new w.Event("change"));
       await tick();

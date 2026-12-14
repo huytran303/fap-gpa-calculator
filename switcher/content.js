@@ -247,16 +247,21 @@
   function pickDefaultTerm(terms) {
     if (!Array.isArray(terms) || terms.length === 0) return null;
 
-    const pageTermSelect = document.querySelector('select[data-field-name="termId"]');
-    if (pageTermSelect && pageTermSelect.value) {
-      const matched = terms.find((t) => String(t.value) === String(pageTermSelect.value));
-      if (matched) return matched;
+    // FAP may preselect an older term and return the list in either order.
+    const seasons = ["spring", "summer", "fall", "winter"];
+    let latest = null;
+    let latestRank = -1;
+    for (const term of terms) {
+      const key = termKey(term.label);
+      if (!key) continue;
+      const year = Number(key.slice(-4));
+      const rank = year * seasons.length + seasons.indexOf(key.slice(0, -4));
+      if (rank > latestRank) {
+        latest = term;
+        latestRank = rank;
+      }
     }
-
-    const defaultFlagged = terms.find((t) => t.isDefault);
-    if (defaultFlagged) return defaultFlagged;
-
-    return terms[terms.length - 1];
+    return latest ?? terms.find(t => t.isDefault) ?? terms[0];
   }
 
   function termKey(label) {
