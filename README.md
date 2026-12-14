@@ -1,6 +1,6 @@
 # FAP GPA Calculator
 
-A Chrome extension that calculates credit-weighted GPA directly on the FAP transcript page of FPT University.
+A Chrome extension that calculates credit-weighted GPA and helps students compare and request class changes on FPT University’s FAP.
 
 **[Install from the Chrome Web Store](https://chromewebstore.google.com/detail/fap-gpa-calculator/caokkppffcgnaajgapeoghiagneombhj)**
 
@@ -15,9 +15,15 @@ A Chrome extension that calculates credit-weighted GPA directly on the FAP trans
 - Predicts the grade you need in remaining courses, and the final exam score needed to pass
 - Only passed courses with a grade are counted; courses in progress are skipped
 
+## Class changes
+
+On FAP, click **Đổi lớp** in the bottom right or use the extension icon. Select a term and subject. Add your current classes and busy slots to the weekly grid so the panel can flag overlaps. The panel remembers previously available classes and marks them full when they disappear.
+
+Review the reason in settings, click **Chuyển**, then **Gửi đơn** to submit. The extension rechecks availability before sending. Check **Xem đơn** on FAP for the official result.
+
 ## Privacy
 
-The extension runs only on `https://fap.fpt.edu.vn/*` and computes everything in the browser. It collects nothing and sends nothing anywhere. The only permission is `storage`, used to remember your choices. See [privacy policy](store/privacy-policy.md).
+The extension runs on `https://fap.fpt.edu.vn/*`. GPA calculations stay in the browser. Class changes use your signed-in FAP session. The only extension permission is `storage`. See the [privacy policy](store/privacy-policy.md).
 
 This is an unofficial extension and is not affiliated with FPT University.
 
@@ -30,7 +36,7 @@ This is an unofficial extension and is not affiliated with FPT University.
 
 ## Development
 
-No build step: `content.js` and `grade.js` are loaded as content scripts.
+No build step: `content.js`, `grade.js` and the switcher scripts load directly from the manifest.
 
 ```bash
 npm install
