@@ -561,13 +561,18 @@
 
       const respHtml = await postResp.text();
 
+      // The open-course list excludes the student's own class. After a real
+      // transfer the target leaves the list and the old class shows up in it, so
+      // "target gone" alone does not mean the class filled up.
       let courseStillOpenAfter = undefined;
+      let movedIntoTarget = false;
       try {
-        const postPathname = new URL(postResp.url, window.location.origin).pathname.toLowerCase();
-        if (postPathname.includes("/application/create")) {
-          const afterCourses = await fetchJsonSameOrigin(checkUrl);
-          const afterList = Array.isArray(afterCourses) ? afterCourses : [];
-          courseStillOpenAfter = afterList.some((c) => String(c.value) === activeCourseId);
+        const afterCourses = await fetchJsonSameOrigin(checkUrl);
+        if (Array.isArray(afterCourses)) {
+          const before = new Set(liveList.map((c) => String(c.value)));
+          courseStillOpenAfter = afterCourses.some((c) => String(c.value) === activeCourseId);
+          movedIntoTarget =
+            !courseStillOpenAfter && afterCourses.some((c) => !before.has(String(c.value)));
         }
       } catch (_ignore) {
         courseStillOpenAfter = undefined;
@@ -577,7 +582,8 @@
         status: postResp.status,
         url: postResp.url,
         htmlText: respHtml,
-        courseStillOpenAfter
+        courseStillOpenAfter,
+        movedIntoTarget
       });
 
       if (verdict.reasonType === "UNKNOWN") {

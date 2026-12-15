@@ -285,7 +285,7 @@
   /**
    * Analyzes HTML + response metadata returned from POST /Application/Create.
    */
-  function analyzeSubmitResponse({ status, url, htmlText, courseStillOpenAfter }) {
+  function analyzeSubmitResponse({ status, url, htmlText, courseStillOpenAfter, movedIntoTarget }) {
     const safeHtml = typeof htmlText === "string" ? htmlText : "";
     let finalPathname = "";
     try {
@@ -332,9 +332,25 @@
     }
     const extractedToastType = toastTypeMatch ? toastTypeMatch[1].toLowerCase() : "";
 
+    const toastIsError = extractedToastType === "error" || extractedToastType === "warning";
+
+    // Positive evidence outranks markup scraped below: the landing page can carry
+    // static alert/validation blocks that are unrelated to this submission.
+    if (
+      status >= 200 &&
+      status < 300 &&
+      (extractedToastType === "success" || (movedIntoTarget && !toastIsError))
+    ) {
+      return {
+        ok: true,
+        reasonType: "SUCCESS",
+        message: extractedToastType === "success" ? extractedToastMsg : ""
+      };
+    }
+
     // Extract ASP.NET validation summary / alert errors via regex fallback (DOMParser used in browser too).
     const errorMessages = [];
-    if (extractedToastType === "error" || extractedToastType === "warning") {
+    if (toastIsError) {
       if (extractedToastMsg) {
         errorMessages.push(extractedToastMsg);
       }
@@ -380,14 +396,6 @@
         ok: false,
         reasonType: "SERVER_ERROR",
         message: combined
-      };
-    }
-
-    if (status >= 200 && status < 300 && extractedToastType === "success") {
-      return {
-        ok: true,
-        reasonType: "SUCCESS",
-        message: extractedToastMsg
       };
     }
 

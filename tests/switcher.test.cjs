@@ -91,3 +91,24 @@ for (const full of [false, true]) {
     }
   });
 }
+
+test("Submit verdict trusts positive evidence over scraped page markup", () => {
+  const { analyzeSubmitResponse } = require("../switcher/schedule_parser.js");
+  const staticAlert = '<div class="alert alert-danger">Lưu ý khi nộp đơn</div>';
+  const base = { status: 200, url: "https://fap.fpt.edu.vn/Application/Create" };
+  const toast = type => `<script>sessionStorage.setItem("toast_type", "${type}")</script>`;
+
+  assert.equal(analyzeSubmitResponse({ ...base, htmlText: staticAlert + toast("success") }).ok, true);
+  assert.equal(
+    analyzeSubmitResponse({ ...base, htmlText: staticAlert, courseStillOpenAfter: false, movedIntoTarget: true }).ok,
+    true
+  );
+  assert.equal(
+    analyzeSubmitResponse({ ...base, htmlText: "", courseStillOpenAfter: false }).reasonType,
+    "CLASS_FULL"
+  );
+  assert.equal(
+    analyzeSubmitResponse({ ...base, htmlText: toast("error"), movedIntoTarget: true }).ok,
+    false
+  );
+});
