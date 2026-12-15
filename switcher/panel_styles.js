@@ -464,6 +464,11 @@ globalThis.FapSwitcherStyles = `
   }
   .option-name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; font-size: 15px; font-weight: 700; }
   .option-name small { font-size: 12px; font-weight: 600; color: var(--ink-soft); }
+  .size {
+    display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 6px;
+    background: var(--sunken); color: var(--ink-soft); font-size: 12px; font-weight: 600; white-space: nowrap;
+  }
+  .size svg { width: 13px; height: 13px; }
   .option-note { font-size: 12px; color: var(--ink-soft); }
   .option-note.bad { color: var(--bad); font-weight: 600; }
   .option-note.good { color: var(--ok); font-weight: 600; }

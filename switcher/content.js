@@ -8,10 +8,17 @@
 
   const Core = window.FapSwitcherCore;
   const Att = window.FapAttendance;
-  if (!Core || !Att) {
-    console.error("[FAP Switcher] schedule_parser.js or attendance_parser.js missing.");
+  const Sizes = window.FapClassSizes;
+  if (!Core || !Att || !Sizes) {
+    console.error("[FAP Switcher] a parser script is missing.");
     return;
   }
+
+  const CLASS_LIST_PATH = "/StudentClasses";
+  const CLASS_SIZE_TTL_MS = 60 * 1000;
+  const CLASS_SIZE_PAGE = 50;
+  // ponytail: one subject is expected to fit in a few pages; raise if a subject ever has more than 500 classes.
+  const CLASS_SIZE_MAX_PAGES = 10;
 
   const ATTENDANCE_PATH = "/Report/Attendance";
   // Placed classes rarely change; "Tải lại" and a sent request refresh them sooner.
@@ -354,7 +361,7 @@
     if (resp.status === 401 || resp.status === 403) {
       throw new Error(`HTTP ${resp.status} - Phiên FAP hết hạn hoặc vướng xác minh Cloudflare. Hãy F5 lại trang FAP.`);
     }
-    if (!resp.ok) throw new Error(`HTTP ${resp.status} khi tải lịch đã xếp.`);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status} khi tải dữ liệu từ FAP.`);
     const html = Att.extractHtml(await resp.text(), resp.headers.get("content-type"));
     if (/\/(Account|Auth)\/Login/i.test(resp.url || "")) {
       throw new Error("Phiên đăng nhập FAP đã hết hạn. Hãy đăng nhập lại.");
@@ -538,6 +545,110 @@
     render();
   }
 
+  // ---------------- Student count per class ----------------
+  // Extra information only: it never changes isFull, the order of classes or
+  // whether a request can be sent.
+
+  // "termId|subjectId" -> { at, rows, promise }. A failed load is kept too, so it
+  // is not tried again before the TTL runs out or the student presses "Tải lại".
+  const classSizeCache = new Map();
+  // Becomes "keyword" once FAP shows it does not filter by the transfer form's subject ids.
+  let classSizeFilter = "subjectId";
+
+  /** Rows of /StudentClasses for one subject of one term, all pages. */
+  async function fetchClassSizes(termId, subject) {
+    const load = async (byKeyword) => {
+      const rows = [];
+      const seen = new Set();
+      for (let page = 1; page <= CLASS_SIZE_MAX_PAGES; page += 1) {
+        const url = new URL(CLASS_LIST_PATH, location.origin);
+        url.search = new URLSearchParams({
+          termId,
+          subjectId: byKeyword ? "" : subject.subjectId,
+          keyword: byKeyword ? subject.subjectCode : "",
+          pageSize: String(CLASS_SIZE_PAGE),
+          pageIndex: String(page)
+        });
+        const doc = await fetchHtmlSameOrigin(url.href);
+        const found = Sizes.parseClassSizes(doc);
+        if (!found) {
+          throw new Error(
+            Att.looksLikeLogin(doc.documentElement.outerHTML)
+              ? "Phiên đăng nhập FAP đã hết hạn."
+              : "Không đọc được bảng lớp môn trên FAP."
+          );
+        }
+        const fresh = found.filter((row) => {
+          const key = row.courseId || `${row.subjectText}|${row.className}`;
+          if (seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        });
+        // Other subjects in the answer: the id filter is not working. Stop here
+        // instead of paging through every class of the school.
+        if (!byKeyword && fresh.some((row) => !Sizes.subjectMatches(row.subjectText, subject.subjectCode))) {
+          return null;
+        }
+        rows.push(...fresh);
+        if (found.length < CLASS_SIZE_PAGE || fresh.length === 0) break;
+      }
+      return rows.filter((row) => Sizes.subjectMatches(row.subjectText, subject.subjectCode));
+    };
+
+    if (classSizeFilter === "subjectId") {
+      const rows = await load(false);
+      if (rows && rows.length > 0) return rows;
+      const byKeyword = await load(true);
+      if (byKeyword.length > 0) classSizeFilter = "keyword";
+      return byKeyword;
+    }
+    return load(true);
+  }
+
+  /**
+   * Loads the counts of the subject on screen, at most once per TTL and never
+   * twice at the same time. Rendering, hovering, searching and filtering do not
+   * come through here.
+   */
+  function ensureClassSizes({ force = false } = {}) {
+    const termId = state.selectedTermId;
+    const subject = activeSubject();
+    if (!termId || !subject) return;
+    const key = `${termId}|${subject.subjectId}`;
+    const cached = classSizeCache.get(key);
+    if (cached && (cached.promise || (!force && Date.now() - cached.at < CLASS_SIZE_TTL_MS))) return;
+
+    // Counts already on screen stay there while fresh ones load.
+    const slot = { at: Date.now(), rows: cached ? cached.rows : null, promise: null };
+    slot.promise = fetchClassSizes(termId, subject)
+      .then(
+        (rows) => {
+          slot.rows = rows;
+        },
+        (err) => {
+          slot.rows = null;
+          pushLog("warning", `Không lấy được sĩ số ${subject.subjectCode}: ${err && err.message ? err.message : err}`);
+        }
+      )
+      .finally(() => {
+        slot.promise = null;
+        slot.at = Date.now();
+        applyClassSizes();
+        render();
+      });
+    classSizeCache.set(key, slot);
+  }
+
+  /** Writes the cached counts of the selected term into the class entries. */
+  function applyClassSizes() {
+    for (const subject of state.subjects) {
+      const slot = classSizeCache.get(`${state.selectedTermId}|${subject.subjectId}`);
+      if (slot && !(slot.promise && !slot.rows)) {
+        state.courseEntries = Sizes.mergeClassSizes(state.courseEntries, slot.rows || [], subject.subjectId);
+      }
+    }
+  }
+
   /**
    * A newer scan replaces a running one, so a term change or a finished transfer
    * never ends up showing the older scan's data. Background refreshes just skip.
@@ -604,6 +715,8 @@
       if (!subjectsList.some((s) => s.subjectId === state.activeSubjectId)) {
         state.activeSubjectId = subjectsList.length > 0 ? subjectsList[0].subjectId : "";
       }
+      // Not awaited: the class list shows first, the counts follow.
+      ensureClassSizes({ force: refreshEnrollment });
 
       const termCacheKey = termId || "DEFAULT_TERM";
       if (!state.knownCoursesByTerm[termCacheKey]) {
@@ -657,7 +770,8 @@
             classShortName,
             description,
             sessions,
-            isFull: false
+            isFull: false,
+            studentCount: null
           });
         }
 
@@ -675,7 +789,8 @@
             classShortName: cachedInfo.classShortName,
             description: cachedInfo.description || "",
             sessions,
-            isFull: true
+            isFull: true,
+            studentCount: null
           });
         }
 
@@ -687,6 +802,7 @@
 
       const allEntries = perSubjectEntries.flat();
       state.courseEntries = allEntries;
+      applyClassSizes();
       state.lastScanTime = new Date();
       state.scanError = "";
 
@@ -922,7 +1038,8 @@
       time: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2",
       lock: "M6 11h12q1 0 1 1v7q0 1-1 1H6q-1 0-1-1v-7q0-1 1-1M8 11V8a4 4 0 0 1 8 0v3",
       prev: "M15 6l-6 6 6 6",
-      next: "M9 6l6 6-6 6"
+      next: "M9 6l6 6-6 6",
+      users: "M16 19v-1a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v1M9.5 10a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7M21 19v-1a4 4 0 0 0-3-3.9M15.5 3.1a3.5 3.5 0 0 1 0 6.8"
     };
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     svg.setAttribute("viewBox", "0 0 24 24");
@@ -1117,6 +1234,7 @@
     state.filters.cell = null;
     state.filters.query = "";
     ui.search.value = "";
+    ensureClassSizes();
     render();
   }
 
@@ -2207,6 +2325,21 @@
     return ["good", text];
   }
 
+  function sizeBadge(entry) {
+    const slot = classSizeCache.get(`${state.selectedTermId}|${entry.subjectId}`);
+    const count = entry.studentCount;
+    let text = "-- SV";
+    let title = "Không lấy được thông tin sĩ số";
+    if (typeof count === "number") {
+      text = `${count} SV`;
+      title = `Sĩ số hiện tại: ${count} sinh viên`;
+    } else if (!slot || slot.promise) {
+      text = "…";
+      title = "Đang tải sĩ số";
+    }
+    return h("span", { class: "size", title, "aria-label": title }, icon("users"), text);
+  }
+
   function optionCard(option) {
     const { entry } = option;
     const key = entry.uniqueKey;
@@ -2236,6 +2369,7 @@
           "span",
           { class: "option-name" },
           entry.classShortName,
+          sizeBadge(entry),
           entry.isFull && h("small", {}, "Đã đầy")
         ),
         h("span", { class: "session-summary" }, Core.formatSessionsSummary(entry.sessions)),

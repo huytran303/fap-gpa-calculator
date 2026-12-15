@@ -348,7 +348,7 @@ const TERMS = [
 const FALL_COURSES = [{ id: "c-prf", label: "Programming Fundamentals (PRF192) (SE1801)" }];
 const FALL_ROWS = { "c-prf": weeklyRows("2026-09-07", "2026-11-13", { 2: "07:30 - 09:50", 5: "07:30 - 09:50" }) };
 
-async function boot(t, { attendance, stored = {} } = {}) {
+async function boot(t, { attendance, classes, stored = {} } = {}) {
   const dom = new JSDOM("<body></body>", { runScripts: "outside-only", url: "https://fap.fpt.edu.vn/Report/Transcript" });
   const w = dom.window;
   const observers = [];
@@ -379,7 +379,7 @@ async function boot(t, { attendance, stored = {} } = {}) {
     runtime: { onMessage: { addListener: (listener) => { toggle = listener; } } }
   };
 
-  const calls = { attendance: [], posts: [], running: 0, peak: 0 };
+  const calls = { attendance: [], classes: [], posts: [], running: 0, peak: 0 };
   const defaultAttendance = (url) => {
     const termId = url.searchParams.get("termId");
     const courseId = url.searchParams.get("courseId") || "";
@@ -407,6 +407,11 @@ async function boot(t, { attendance, stored = {} } = {}) {
       } finally {
         calls.running -= 1;
       }
+    }
+    if (url.pathname === "/StudentClasses") {
+      calls.classes.push(url.searchParams);
+      await new Promise((resolve) => setImmediate(resolve));
+      return classes ? classes(url) : new Response("", { status: 500 });
     }
     if (url.pathname.endsWith("/Create")) {
       return new Response('<form id="test-create-app-form"><input name="__RequestVerificationToken" value="token"><input name="Mssv" value="HE000001"></form>');
@@ -443,7 +448,7 @@ async function boot(t, { attendance, stored = {} } = {}) {
   };
   const text = () => panel.querySelector("dialog").textContent;
   const blocks = () => Array.from(panel.querySelectorAll(".calendar .block"), (b) => b.textContent);
-  return { w, panel, calls, storage, settle, open, text, blocks };
+  return { w, panel, calls, storage, settle, open, text, blocks, toggle: () => toggle({ type: "FAP_SWITCHER_TOGGLE" }, {}, () => {}) };
 }
 
 test("Opening the panel shows every placed class of the selected term without manual input", async (t) => {
@@ -639,4 +644,155 @@ test("A term without placed classes says so and keeps manual input available", a
   assert.equal(blocks().length, 0);
   assert.match(panel.querySelector(".week-head").textContent, /Thêm lịch HCM202/);
   assert.ok(panel.querySelector('[data-fk="edit-s-hcm"]'));
+});
+
+// ---------- student counts from /StudentClasses (mocked) ----------
+
+function classPage(rows) {
+  return `<table><thead><tr><th>STT</th><th>Học kỳ</th><th>Môn học</th><th>Lớp môn</th><th>Thời gian</th><th>Lịch học</th>
+    <th>Số lượng sinh viên</th><th>Trạng thái đăng ký</th><th>Thao tác</th></tr></thead><tbody>${rows
+      .map(
+        (r, i) => `<tr><td>${i + 1}</td><td>Spring2027</td><td>${r.subject}</td><td>${r.name}</td><td>04/01 - 24/03</td><td>T2</td>
+          <td><span>${r.count}</span></td><td>Đang mở</td><td>${r.id ? `<a href="/StudentClasses/Detail/${r.id}?termId=sp">Xem</a>` : ""}</td></tr>`
+      )
+      .join("")}</tbody></table>`;
+}
+
+const HCM_SIZES = [
+  { id: "o-free", subject: "HCM202", name: "SE1941", count: 27 },
+  { subject: "HCM202", name: "SE1940", count: 31 },
+  { id: "o-full", subject: "HCM202", name: "SE1999", count: 0 }
+];
+const bySubject = (url) =>
+  new Response(classPage(url.searchParams.get("subjectId") === "s-hcm" ? HCM_SIZES : [{ id: "o-vnr", subject: "VNR202", name: "SE1950", count: 12 }]));
+const sizes = (panel) => Array.from(panel.querySelectorAll(".option"), (o) => `${o.querySelector(".option-name").firstChild.textContent} ${o.querySelector(".size").textContent}`);
+
+test("Each class shows its student count without changing what is full or the order", async (t) => {
+  const known = { sp: { "s-hcm": { "o-full": { courseId: "o-full", fullLabel: "SE1999 - Spring2027", classShortName: "SE1999", description: "" } } } };
+  const { panel, calls, settle, open } = await boot(t, { classes: bySubject, stored: { fap_switcher_known_courses_v1: known } });
+  await open();
+
+  assert.equal(calls.classes.length, 1, "only the subject on screen is asked for");
+  assert.deepEqual(
+    Object.fromEntries(calls.classes[0]),
+    { termId: "sp", subjectId: "s-hcm", keyword: "", pageSize: "50", pageIndex: "1" }
+  );
+  // By course id, by subject + class name, and a full class remembered from earlier scans.
+  assert.deepEqual(sizes(panel), ["SE1941 27 SV", "SE1940 31 SV", "SE1999 0 SV"]);
+  assert.equal(panel.querySelector(".size").title, "Sĩ số hiện tại: 27 sinh viên");
+  const cards = Array.from(panel.querySelectorAll(".option"));
+  assert.deepEqual(cards.map((c) => c.classList.contains("full")), [false, false, true], "31 students does not make a class full");
+  assert.match(cards[1].textContent, /Chuyển/);
+  assert.doesNotMatch(cards[1].textContent, /Đã đầy/);
+
+  // Searching, filtering, previewing and re-rendering ask FAP nothing.
+  const search = panel.querySelector('input[type="search"]');
+  search.value = "SE19";
+  search.dispatchEvent(new search.ownerDocument.defaultView.Event("input"));
+  panel.querySelector('[data-fk="period-morning"]').click();
+  panel.querySelector('[data-fk="period-all"]').click();
+  panel.querySelector('[data-fk="option-s-hcm::o-free"]').click();
+  await settle();
+  assert.equal(calls.classes.length, 1);
+
+  // Another subject: one request for it. Coming back within the TTL: none.
+  panel.querySelector('[data-fk="subject-s-vnr"]').click();
+  assert.equal(panel.querySelector(".size").title, "Đang tải sĩ số");
+  await settle();
+  assert.deepEqual(sizes(panel), ["SE1950 12 SV"]);
+  panel.querySelector('[data-fk="subject-s-hcm"]').click();
+  panel.querySelector('[data-fk="subject-s-vnr"]').click();
+  panel.querySelector('[data-fk="subject-s-hcm"]').click();
+  await settle();
+  assert.equal(calls.classes.length, 2);
+  assert.deepEqual(sizes(panel)[0], "SE1941 27 SV", "a late answer for one subject never lands on another");
+
+  // "Tải lại" reads the subject on screen again.
+  panel.querySelector('button[aria-label="Tải lại"]').click();
+  await settle();
+  assert.equal(calls.classes.length, 3);
+  assert.equal(calls.classes[2].get("subjectId"), "s-hcm");
+  assert.equal(calls.posts.length, 0);
+});
+
+test("When FAP ignores the subject id, the subject code is used and class names are not mixed up", async (t) => {
+  const everything = [
+    { subject: "VNR202", name: "SE1941", count: 5 },
+    { subject: "HCM202", name: "SE1941", count: 27 },
+    { subject: "HCM2020", name: "SE1940", count: 99 },
+    { subject: "VNR202", name: "SE1950", count: 12 }
+  ];
+  const { panel, calls, settle, open } = await boot(t, {
+    classes: (url) => new Response(classPage(everything.filter((r) => r.subject.includes(url.searchParams.get("keyword")))))
+  });
+  await open();
+  assert.deepEqual(calls.classes.map((q) => [q.get("subjectId"), q.get("keyword")]), [["s-hcm", ""], ["", "HCM202"]]);
+  assert.deepEqual(sizes(panel), ["SE1941 27 SV", "SE1940 -- SV"], "same class name in another subject is not used");
+  assert.equal(panel.querySelectorAll(".size")[1].title, "Không lấy được thông tin sĩ số");
+
+  panel.querySelector('[data-fk="subject-s-vnr"]').click();
+  await settle();
+  assert.deepEqual(calls.classes.slice(2).map((q) => [q.get("subjectId"), q.get("keyword")]), [["", "VNR202"]]);
+  assert.deepEqual(sizes(panel), ["SE1950 12 SV"]);
+});
+
+test("A subject spread over several pages is read page by page", async (t) => {
+  const filler = Array.from({ length: 50 }, (_unused, i) => ({ id: `x-${i}`, subject: "HCM202", name: `XX${i}`, count: i }));
+  const { panel, calls, open } = await boot(t, {
+    classes: (url) => new Response(classPage(url.searchParams.get("pageIndex") === "1" ? filler : HCM_SIZES))
+  });
+  await open();
+  assert.deepEqual(calls.classes.map((q) => q.get("pageIndex")), ["1", "2"]);
+  assert.equal(sizes(panel)[0], "SE1941 27 SV");
+});
+
+for (const [name, answer] of [
+  ["HTTP 500", () => new Response("Server Error", { status: 500 })],
+  ["an expired session", () => new Response('<form action="/Account/Login">Đăng nhập với FeID</form>')],
+  ["a table without the count column", () => new Response("<table><thead><tr><th>Lớp môn</th><th>Môn học</th></tr></thead><tbody><tr><td>SE1941</td><td>HCM202</td></tr></tbody></table>")]
+]) {
+  test(`Student counts failing with ${name} leave the class list working and are not retried in a loop`, async (t) => {
+    const { panel, calls, settle, open, text } = await boot(t, { classes: answer });
+    await open();
+    assert.deepEqual(sizes(panel), ["SE1941 -- SV", "SE1940 -- SV"]);
+    assert.match(text(), /Không trùng lịch với các môn đã xếp\./);
+    assert.ok(panel.querySelector('[data-fk="go-s-hcm::o-free"]'));
+    const tries = calls.classes.length;
+    assert.ok(tries <= 2, "the id filter and at most one keyword attempt");
+    panel.querySelector('[data-fk="subject-s-vnr"]').click();
+    await settle();
+    panel.querySelector('[data-fk="subject-s-hcm"]').click();
+    await settle();
+    assert.equal(calls.classes.filter((q) => (q.get("subjectId") || q.get("keyword")).toLowerCase().includes("hcm")).length, tries);
+  });
+}
+
+test("Changing term while counts load keeps each term's counts apart", async (t) => {
+  const held = [];
+  const { panel, calls, settle, open } = await boot(t, {
+    classes: (url) =>
+      url.searchParams.get("termId") === "sp"
+        ? new Promise((resolve) => held.push(() => resolve(bySubject(url))))
+        : new Response(classPage([{ id: "o-prf", subject: "PRF192", name: "SE1802", count: 18 }]))
+  });
+  await open();
+  assert.deepEqual(sizes(panel), ["SE1941 …", "SE1940 …"], "the list is there before the counts");
+
+  const term = panel.querySelector('select[aria-label="Học kỳ"]');
+  const change = (value) => {
+    term.value = value;
+    term.dispatchEvent(new term.ownerDocument.defaultView.Event("change"));
+  };
+  change("fa");
+  await settle();
+  held.splice(0).forEach((release) => release());
+  await settle();
+  assert.deepEqual(sizes(panel), ["SE1802 18 SV"]);
+
+  // Back within the TTL: spring's counts come from the cache, fall's are not reused.
+  const before = calls.classes.length;
+  change("sp");
+  await settle();
+  assert.deepEqual(sizes(panel), ["SE1941 27 SV", "SE1940 31 SV"]);
+  assert.equal(calls.classes.length, before);
 });
