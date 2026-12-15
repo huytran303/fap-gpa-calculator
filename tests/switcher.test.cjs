@@ -44,6 +44,7 @@ for (const full of [false, true]) {
       if (path.includes("/Create")) return new Response(
         '<form id="test-create-app-form"><input name="__RequestVerificationToken" value="token"><input name="Mssv" value="student"></form>'
       );
+      if (path.includes("/Report/Attendance")) return new Response('<select id="attendance-report-course"></select>');
       if (path.includes("Terms")) {
         const terms = [
           {value:"term", label:"Fall 2027"},

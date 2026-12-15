@@ -7,10 +7,15 @@
   window.__FAP_QUICK_SWITCHER_LOADED__ = true;
 
   const Core = window.FapSwitcherCore;
-  if (!Core) {
-    console.error("[FAP Switcher] schedule_parser.js missing.");
+  const Att = window.FapAttendance;
+  if (!Core || !Att) {
+    console.error("[FAP Switcher] schedule_parser.js or attendance_parser.js missing.");
     return;
   }
+
+  const ATTENDANCE_PATH = "/Report/Attendance";
+  // Placed classes rarely change; "Tải lại" and a sent request refresh them sooner.
+  const ENROLLMENT_TTL_MS = 30 * 60 * 1000;
 
   const TRANSFER_APP_TYPE_ID = "896f9f01-814a-8d72-b71b-d709297ddbdd";
   const TRANSFER_CREATE_PATH = `/Application/Create?applicationTypeId=${TRANSFER_APP_TYPE_ID}`;
@@ -35,15 +40,31 @@
   ];
 
   // Pseudo subject for hours the student keeps free (work, subjects FAP does not list).
-  const BUSY_ID = "__busy__";
+  const BUSY_ID = Att.BUSY_ID;
+  const PENDING_PREFIX = Att.PENDING_PREFIX;
   const BUSY_CODE = "Bận";
 
   const STORAGE_KEYS = {
     reason: "fap_switcher_reason",
     showFullHistory: "fap_switcher_show_full",
     knownCoursesByTerm: "fap_switcher_known_courses_v1",
-    myClassesByTerm: "fap_switcher_my_classes_v1"
+    myClassesByTerm: "fap_switcher_my_classes_v1",
+    // { account, terms: { termId: { fetchedAt, classes, failed } } } for one student only
+    enrollment: "fap_switcher_enrollment_v1"
   };
+
+  const NO_SAVED = Object.freeze({});
+  const NO_CLASSES = Object.freeze([]);
+  const KIND_LABEL = {
+    attendance: "Lịch FAP đã xếp",
+    manual: "Lịch tự nhập",
+    busy: "Giờ bận cá nhân",
+    pending: "Đã gửi đơn, chờ FAP xác nhận"
+  };
+
+  function emptyEnrollment(termId) {
+    return { termId, status: "idle", classes: NO_CLASSES, failed: [], error: "", fetchedAt: 0 };
+  }
 
   const state = {
     isOpen: false,
@@ -61,8 +82,16 @@
     scanError: "",
     reasonText: DEFAULT_REASON,
     knownCoursesByTerm: {},
-    // termId -> subjectId -> { code, label, courseId, sessions, source }
+    // termId -> key -> { code, label, courseId, sessions, source, override? }
+    // key: subjectId (hours entered by hand), BUSY_ID, or "pending:<subjectId>"
+    // (a transfer request that FAP has not confirmed yet).
     myClassesByTerm: {},
+    // Classes FAP placed the student in, read from /Report/Attendance.
+    // status: idle | loading | ok | partial | empty | error
+    enrollment: emptyEnrollment(""),
+    enrollSeq: 0,
+    view: { mode: "term", phase: 0, week: "" },
+    openBlock: null,
     autoRefreshSec: 0,
     autoRefreshTimer: null,
     notice: null,
@@ -84,7 +113,11 @@
   };
 
   function myClasses() {
-    return state.myClassesByTerm[state.selectedTermId] || {};
+    return state.myClassesByTerm[state.selectedTermId] || NO_SAVED;
+  }
+
+  function officialClasses() {
+    return state.enrollment.termId === state.selectedTermId ? state.enrollment.classes : NO_CLASSES;
   }
 
   function saveMyClass(id, value) {
@@ -301,11 +334,215 @@
     return results;
   }
 
+  // ---------------- Classes FAP has placed the student in ----------------
+
+  function attendanceUrl(termId, courseId) {
+    const url = new URL(ATTENDANCE_PATH, location.origin);
+    url.searchParams.set("termId", termId);
+    if (courseId) url.searchParams.set("courseId", courseId);
+    return url.href;
+  }
+
+  async function fetchHtmlSameOrigin(url) {
+    const resp = await fetch(url, {
+      method: "GET",
+      mode: "same-origin",
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: { Accept: "text/html,application/xhtml+xml,application/json" }
+    });
+    if (resp.status === 401 || resp.status === 403) {
+      throw new Error(`HTTP ${resp.status} - Phiên FAP hết hạn hoặc vướng xác minh Cloudflare. Hãy F5 lại trang FAP.`);
+    }
+    if (!resp.ok) throw new Error(`HTTP ${resp.status} khi tải lịch đã xếp.`);
+    const html = Att.extractHtml(await resp.text(), resp.headers.get("content-type"));
+    if (/\/(Account|Auth)\/Login/i.test(resp.url || "")) {
+      throw new Error("Phiên đăng nhập FAP đã hết hạn. Hãy đăng nhập lại.");
+    }
+    return new DOMParser().parseFromString(html, "text/html");
+  }
+
+  /** Why a 200 page is not the attendance report. */
+  function pageProblem(doc) {
+    return Att.looksLikeLogin(doc.documentElement.outerHTML)
+      ? "Phiên đăng nhập FAP đã hết hạn hoặc vướng Cloudflare. Hãy F5 lại trang FAP."
+      : "Không đọc được trang Attendance. FAP có thể đang lỗi hoặc đã đổi giao diện.";
+  }
+
+  /** Classes FAP lists for the term, and the term id the report itself uses. */
+  async function fetchEnrolledCourses(termId, termLabel) {
+    let pageTermId = termId;
+    let doc = await fetchHtmlSameOrigin(attendanceUrl(termId));
+    let terms = Att.parseTermOptions(doc);
+
+    if (terms.length > 0 && !terms.some((t) => t.value === termId)) {
+      // The report may number its terms differently: fall back to the term name.
+      const wanted = termKey(termLabel);
+      const same = wanted && terms.find((t) => termKey(t.label) === wanted);
+      if (!same) return { courses: [], pageTermId };
+      pageTermId = same.value;
+      doc = await fetchHtmlSameOrigin(attendanceUrl(pageTermId));
+      terms = Att.parseTermOptions(doc);
+    }
+
+    const shown = terms.find((t) => t.selected);
+    if (shown && shown.value !== pageTermId) {
+      throw new Error("FAP trả về lịch của học kỳ khác với học kỳ đang chọn.");
+    }
+    const courses = Att.parseEnrolledCourses(doc, termId);
+    if (!courses) throw new Error(pageProblem(doc));
+    return { courses, pageTermId };
+  }
+
+  async function fetchCourseAttendance(termId, courseId) {
+    const doc = await fetchHtmlSameOrigin(attendanceUrl(termId, courseId));
+    const select = doc.querySelector("#attendance-report-course");
+    const shown = select && select.querySelector("option[selected]");
+    if (shown && shown.getAttribute("value") && shown.getAttribute("value") !== courseId) {
+      throw new Error("FAP trả về lịch của lớp khác.");
+    }
+    const sessions = Att.parseAttendanceSessions(doc);
+    if (sessions) return sessions;
+    // The report is there but shows no table: a class without a schedule yet.
+    if (select) return [];
+    throw new Error(pageProblem(doc));
+  }
+
+  let enrollCache = null; // { account, terms: Promise<{ termId: { fetchedAt, classes, failed } }> }
+  let enrollFlight = null; // { termId, promise }
+
+  /** Cached classes of the signed-in student. Nothing is read for another account. */
+  function loadEnrollCache() {
+    const account = state.mssv.trim().toLowerCase();
+    if (!enrollCache || enrollCache.account !== account) {
+      const terms = account
+        ? storageGet([STORAGE_KEYS.enrollment]).then((res) => {
+            const saved = res[STORAGE_KEYS.enrollment];
+            const mine = saved && saved.account === account && saved.terms;
+            return mine && typeof mine === "object" ? mine : {};
+          })
+        : Promise.resolve({});
+      enrollCache = { account, terms };
+    }
+    return enrollCache;
+  }
+
+  /**
+   * Loads the classes FAP placed the student in for one term. One run per term at
+   * a time; a run for a term the student has left is dropped. Never called by the
+   * auto refresh of open classes.
+   */
+  function syncEnrolledClasses(termId, termLabel, { force = false } = {}) {
+    if (!termId) return Promise.resolve();
+    if (!force && enrollFlight && enrollFlight.termId === termId) return enrollFlight.promise;
+
+    state.enrollSeq += 1;
+    const seq = state.enrollSeq;
+    const isStale = () => seq !== state.enrollSeq || termId !== state.selectedTermId;
+    const promise = runEnrollmentSync(termId, termLabel, force, isStale).finally(() => {
+      if (enrollFlight && enrollFlight.promise === promise) enrollFlight = null;
+    });
+    enrollFlight = { termId, promise };
+    return promise;
+  }
+
+  async function runEnrollmentSync(termId, termLabel, force, isStale) {
+    let cached = null;
+    try {
+      const cache = loadEnrollCache();
+      const terms = await cache.terms;
+      if (isStale()) return;
+      cached = terms[termId] && Array.isArray(terms[termId].classes) ? terms[termId] : null;
+      const cachedFailed = cached && Array.isArray(cached.failed) ? cached.failed : [];
+
+      if (cached && !force && cachedFailed.length === 0 && Date.now() - cached.fetchedAt < ENROLLMENT_TTL_MS) {
+        state.enrollment = {
+          ...emptyEnrollment(termId),
+          status: cached.classes.length > 0 ? "ok" : "empty",
+          classes: cached.classes,
+          fetchedAt: cached.fetchedAt
+        };
+        afterEnrollmentChange();
+        return;
+      }
+
+      // Until fresh data arrives the last known classes stay on screen.
+      const previous = cached ? cached.classes : NO_CLASSES;
+      state.enrollment = {
+        ...emptyEnrollment(termId),
+        status: "loading",
+        classes: previous,
+        fetchedAt: cached ? cached.fetchedAt : 0
+      };
+      render();
+
+      const { courses, pageTermId } = await fetchEnrolledCourses(termId, termLabel);
+      if (isStale()) return;
+
+      const failed = [];
+      let firstError = null;
+      const classes = await mapWithConcurrency(courses, 3, async (course) => {
+        try {
+          if (isStale()) return null;
+          return Att.buildEnrolledClass(course, await fetchCourseAttendance(pageTermId, course.courseId));
+        } catch (err) {
+          firstError = firstError || err;
+          failed.push(course.subjectCode);
+          const old = previous.find((c) => c.courseId === course.courseId);
+          return old || Att.buildEnrolledClass(course, null);
+        }
+      });
+      if (isStale()) return;
+      if (courses.length > 0 && failed.length === courses.length) throw firstError;
+
+      const fetchedAt = Date.now();
+      terms[termId] = { fetchedAt, classes, failed };
+      if (cache.account) {
+        storageSet({ [STORAGE_KEYS.enrollment]: { account: cache.account, terms } });
+      }
+      state.enrollment = {
+        termId,
+        status: failed.length > 0 ? "partial" : classes.length > 0 ? "ok" : "empty",
+        classes,
+        failed,
+        error: "",
+        fetchedAt
+      };
+      pushLog(
+        failed.length > 0 ? "warning" : "info",
+        `Đồng bộ ${classes.length - failed.length}/${classes.length} lớp đã xếp từ FAP.`
+      );
+    } catch (err) {
+      if (isStale()) return;
+      const error = err && err.message ? err.message : String(err);
+      state.enrollment = {
+        ...emptyEnrollment(termId),
+        status: "error",
+        classes: cached ? cached.classes : NO_CLASSES,
+        fetchedAt: cached ? cached.fetchedAt : 0,
+        error
+      };
+      pushLog("error", `Không đồng bộ được lịch đã xếp: ${error}`);
+    }
+    afterEnrollmentChange();
+  }
+
+  /** A request is settled only once FAP itself lists the student in the new class. */
+  function afterEnrollmentChange() {
+    for (const item of schedule()) {
+      if (item.kind === "pending" && item.confirmed) {
+        saveMyClass(item.id, null);
+        pushLog("success", `FAP đã xác nhận chuyển ${item.code} sang ${item.label}.`);
+      }
+    }
+    render();
+  }
+
   /**
    * A newer scan replaces a running one, so a term change or a finished transfer
    * never ends up showing the older scan's data. Background refreshes just skip.
    */
-  async function scanAllTransferableClasses({ background = false } = {}) {
+  async function scanAllTransferableClasses({ background = false, refreshEnrollment = false } = {}) {
     if (background && state.isScanning) return;
     state.confirmKey = null;
     state.scanSeq += 1;
@@ -345,6 +582,9 @@
 
       const termId = state.selectedTermId;
       const termLabel = state.selectedTermLabel;
+
+      // Runs next to the open-class scan and draws itself when it is done.
+      if (!background) syncEnrolledClasses(termId, termLabel, { force: refreshEnrollment });
 
       const rawSubjects = await fetchJsonSameOrigin(termUrl(endpoints.subjects));
       if (isStale()) return;
@@ -591,16 +831,23 @@
         return;
       }
       if (verdict.ok) {
-        await saveMyClass(entry.subjectId, {
+        // Sent is not granted: the current schedule stays until Attendance shows
+        // the new class. The request is only remembered as pending.
+        await saveMyClass(PENDING_PREFIX + entry.subjectId, {
           code: entry.subjectCode,
           label: entry.classShortName,
           courseId: activeCourseId,
           sessions: entry.sessions,
-          source: "transfer"
+          source: "transfer",
+          at: Date.now()
         });
         state.selectedKey = null;
-        reportResult("success", `Đã gửi đơn chuyển ${move}.`, verdict.message);
-        scanAllTransferableClasses();
+        reportResult(
+          "success",
+          `Đã gửi đơn chuyển ${move}.`,
+          verdict.message || "Lịch hiện tại chỉ đổi khi FAP xác nhận."
+        );
+        scanAllTransferableClasses({ refreshEnrollment: true });
         return;
       }
 
@@ -672,7 +919,10 @@
       calendar: "M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2M3 10h18M8 3v4m8-4v4M8 15h2m4 0h2",
       search: "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6",
       arrow: "M4 12h16m-6-6 6 6-6 6",
-      time: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2"
+      time: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2",
+      lock: "M6 11h12q1 0 1 1v7q0 1-1 1H6q-1 0-1-1v-7q0-1 1-1M8 11V8a4 4 0 0 1 8 0v3",
+      prev: "M15 6l-6 6 6 6",
+      next: "M9 6l6 6-6 6"
     };
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     svg.setAttribute("viewBox", "0 0 24 24");
@@ -693,16 +943,72 @@
       .replace(/^[\s\-–—:(]+|[\s)]+$/g, "");
   }
 
-  /** Everything in the student's week except one subject, as flat sessions. */
+  let scheduleMemo = null;
+
+  /** Official, manual, busy and pending entries of the selected term, merged. */
+  function schedule() {
+    const deps = [officialClasses(), myClasses(), state.subjects];
+    if (!scheduleMemo || deps.some((dep, i) => dep !== scheduleMemo.deps[i])) {
+      scheduleMemo = {
+        deps,
+        items: Att.mergeEnrolledClasses({ enrolled: deps[0], saved: deps[1], subjects: deps[2] })
+      };
+    }
+    return scheduleMemo.items;
+  }
+
+  /** What the student currently has for a subject: the official class or manual hours. */
+  function currentItem(id) {
+    return schedule().find((item) => item.id === id) || null;
+  }
+
+  function pendingItem(subjectId) {
+    return (
+      schedule().find((item) => item.kind === "pending" && item.subjectId === subjectId && !item.confirmed) || null
+    );
+  }
+
+  let slotTimesMemo = null;
+
+  /** Slot hours as the classes of this term use them, defaults for the rest. */
+  function knownSlotTimes() {
+    if (!slotTimesMemo || slotTimesMemo.entries !== state.courseEntries) {
+      slotTimesMemo = {
+        entries: state.courseEntries,
+        times: {
+          ...Core.DEFAULT_SLOT_TIMES,
+          ...Core.buildWeekAxes(state.courseEntries.flatMap((e) => e.sessions)).slotTimes
+        }
+      };
+    }
+    return slotTimesMemo.times;
+  }
+
+  /**
+   * Everything in the student's week except one subject, as flat sessions.
+   * Official classes come as one session per weekday and time with all its dates.
+   */
   function weekSessions(exceptId) {
     const out = [];
-    for (const [id, mine] of Object.entries(myClasses())) {
+    for (const item of schedule()) {
+      if (item.confirmed) continue;
+      const id = item.kind === "pending" ? item.subjectId : item.id;
       if (id === exceptId) continue;
       // Hours the student ticked by hand only carry a day and a slot.
-      const ticked = mine.source === "manual" && !mine.courseId;
-      for (const s of mine.sessions) {
+      const ticked = item.kind !== "attendance" && item.kind !== "pending" && !item.manual.courseId;
+      for (const s of item.sessions) {
         const time = ticked ? usualTime(id, s) : s.time;
-        out.push({ ...s, time, id, code: mine.code, label: mine.label, isClass: id !== BUSY_ID });
+        out.push({
+          ...s,
+          time,
+          slot: s.slot ?? Core.inferSlot(time, knownSlotTimes()),
+          id,
+          kind: item.kind,
+          code: item.code,
+          label: s.classCode || item.label,
+          courseId: s.courseId || item.courseId || null,
+          isClass: item.kind !== "busy"
+        });
       }
     }
     return out;
@@ -718,20 +1024,41 @@
     return match ? match.time : "";
   }
 
-  function isMyClass(entry) {
-    const mine = myClasses()[entry.subjectId];
-    if (!mine) return false;
-    if (mine.courseId) return mine.courseId === entry.courseId;
-    return Boolean(mine.label) && mine.label.toLowerCase() === entry.classShortName.toLowerCase();
+  /** "T2 slot 3, T4 slot 4" for the student's own class of a subject. */
+  function summaryOf(id) {
+    const seen = new Set();
+    return Core.formatSessionsSummary(
+      weekSessions(null).filter((s) => {
+        const key = Core.cellKey(s.day, s.slot);
+        if (s.id !== id || s.kind === "pending" || seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+    );
+  }
+
+  function sameClass(entry, courseId, label) {
+    if (courseId && courseId === entry.courseId) return true;
+    return Boolean(label) && label.toLowerCase() === entry.classShortName.toLowerCase();
   }
 
   /**
-   * FAP leaves the student's own class out of the open list. So a class we sent a
-   * request for and that is still listed as open has not been granted yet.
+   * FAP leaves the student's own class out of the open list, so it must not be
+   * read as a class that filled up.
    */
+  function isMyClass(entry) {
+    const item = currentItem(entry.subjectId);
+    if (!item) return false;
+    if (item.kind === "attendance") return item.classes.some((c) => sameClass(entry, c.courseId, c.classCode));
+    return item.manual.courseId
+      ? item.manual.courseId === entry.courseId
+      : sameClass(entry, null, item.manual.label);
+  }
+
+  /** A request was sent for this class and FAP has not confirmed it yet. */
   function isPending(entry) {
-    const mine = myClasses()[entry.subjectId];
-    return Boolean(mine) && mine.source === "transfer" && !entry.isFull && isMyClass(entry);
+    const pending = pendingItem(entry.subjectId);
+    return Boolean(pending) && sameClass(entry, pending.courseId, pending.courseId ? "" : pending.label);
   }
 
   function optionsForActiveSubject() {
@@ -739,6 +1066,40 @@
       (e) => e.subjectId === state.activeSubjectId && !(e.isFull && isMyClass(e))
     );
     return Core.rankOptions(entries, weekSessions(state.activeSubjectId));
+  }
+
+  const dm = (iso) => `${iso.slice(8, 10)}/${iso.slice(5, 7)}`;
+  const dmy = (iso) => `${dm(iso)}/${iso.slice(0, 4)}`;
+  const dayName = (day) => (day === "CN" ? "Chủ nhật" : day.replace(/^T(\d)$/, "Thứ $1"));
+
+  function spanText(dates) {
+    if (!dates || dates.length === 0) return "";
+    return dates.length === 1 ? `Chỉ ${dm(dates[0])}` : `${dm(dates[0])} – ${dm(dates[dates.length - 1])}`;
+  }
+
+  /** The part of the term the week table shows: all of it, one study period or one week. */
+  function currentView() {
+    const classes = officialClasses();
+    const dates = classes.flatMap((c) => c.sessions.map((s) => s.date)).sort();
+    const view = { mode: "term", range: null, phases: [], first: "", last: "" };
+    if (dates.length === 0) return view;
+
+    view.phases = Att.studyPhases(classes);
+    view.first = Att.mondayOf(dates[0]);
+    view.last = Att.mondayOf(dates[dates.length - 1]);
+    const want = state.view;
+    if (want.mode === "phase" && view.phases[want.phase]) {
+      view.mode = "phase";
+      view.range = view.phases[want.phase];
+    } else if (want.mode === "week") {
+      if (!want.week || want.week < view.first || want.week > view.last) {
+        const today = Att.mondayOf(new Date().toISOString().slice(0, 10));
+        want.week = today >= view.first && today <= view.last ? today : view.first;
+      }
+      view.mode = "week";
+      view.range = { from: want.week, to: Att.addDays(want.week, 6) };
+    }
+    return view;
   }
 
   function cellText(key) {
@@ -781,12 +1142,13 @@
   }
 
   function startDraft(id, code) {
-    const mine = myClasses()[id];
+    const item = currentItem(id);
+    const mine = item ? weekSessions(null).filter((s) => s.id === id && s.kind !== "pending") : [];
     state.draft = {
       id,
       code,
-      label: mine ? mine.label : "",
-      cells: new Set(mine ? mine.sessions.map((s) => Core.cellKey(s.day, s.slot)) : [])
+      label: item ? item.label : "",
+      cells: new Set(mine.map((s) => Core.cellKey(s.day, s.slot)))
     };
     state.selectedKey = null;
     state.confirmKey = null;
@@ -802,10 +1164,12 @@
         const [day, slot] = key.split("-");
         return { day, slot: Number(slot), time: "", room: "", lecturer: "" };
       });
+      // Saving by hand is a choice: it is shown instead of the FAP schedule until
+      // the student switches back. The FAP data itself is never changed.
       saveMyClass(
         draft.id,
         sessions.length > 0
-          ? { code: draft.code, label: draft.label.trim(), courseId: null, sessions, source: "manual" }
+          ? { code: draft.code, label: draft.label.trim(), courseId: null, sessions, source: "manual", override: true }
           : null
       );
     }
@@ -862,6 +1226,10 @@
         state.selectedTermId = e.target.value;
         state.selectedTermLabel = e.target.selectedOptions[0].textContent;
         state.subjects = [];
+        // Another term's classes must never show under this one.
+        state.enrollSeq += 1;
+        state.enrollment = emptyEnrollment(state.selectedTermId);
+        state.openBlock = null;
         state.notice = null;
         state.scanError = "";
         state.filters.query = ui.search.value = "";
@@ -879,7 +1247,7 @@
     ui.updated = h("span", { class: "updated", role: "status" });
     ui.reload = h(
       "button",
-      { type: "button", class: "btn", title: "Tải lại", "aria-label": "Tải lại", onclick: () => scanAllTransferableClasses() },
+      { type: "button", class: "btn", title: "Tải lại", "aria-label": "Tải lại", onclick: () => scanAllTransferableClasses({ refreshEnrollment: true }) },
       icon("refresh"), h("span", {}, "Tải lại")
     );
     ui.settingsBtn = h(
@@ -1090,11 +1458,13 @@
     if (ui.term.value !== state.selectedTermId) ui.term.value = state.selectedTermId;
     ui.term.title = state.selectedTermLabel || "Học kỳ";
     ui.term.disabled = state.isSubmitting || state.terms.length === 0;
-    ui.reload.disabled = state.isScanning || state.isSubmitting;
+    const syncing = state.enrollment.status === "loading";
+    ui.reload.disabled = state.isScanning || state.isSubmitting || syncing;
 
     let text = "";
     if (state.isSubmitting) text = "Đang gửi đơn…";
     else if (state.isScanning) text = "Đang tải danh sách lớp…";
+    else if (syncing) text = "Đang đồng bộ lịch đã xếp…";
     else if (state.lastScanTime) {
       text = `Cập nhật lúc ${state.lastScanTime.toLocaleTimeString("vi-VN", { hour12: false })}`;
       if (state.autoRefreshSec > 0) text += `, tự tải lại mỗi ${state.autoRefreshSec} giây`;
@@ -1131,35 +1501,54 @@
     ui.notices.replaceChildren(...rows);
   }
   function renderSubjects() {
-    const mineById = myClasses();
+    const items = schedule();
     const listed = new Set(state.subjects.map((s) => s.subjectId));
 
-    const rows = state.subjects.map((subj) => {
-      const open = state.courseEntries.filter((e) => e.subjectId === subj.subjectId && !e.isFull);
-      return subjectRow({
+    const rows = state.subjects.map((subj) =>
+      subjectRow({
         id: subj.subjectId,
         code: subj.subjectCode,
         name: subjectName(subj),
         color: subj.accent,
-        side: state.lastScanTime ? `${open.length} lớp` : "",
-        pending: open.some(isPending),
+        openCount: state.lastScanTime
+          ? state.courseEntries.filter((e) => e.subjectId === subj.subjectId && !e.isFull).length
+          : null,
         onPick: () => selectSubject(subj.subjectId)
-      });
-    });
+      })
+    );
 
-    // Saved earlier this term, but FAP no longer lets the student move out of it.
-    for (const [id, mine] of Object.entries(mineById)) {
-      if (id === BUSY_ID || listed.has(id) || !state.lastScanTime) continue;
-      rows.push(
-        subjectRow({
-          id,
-          code: mine.code,
-          name: "FAP không còn cho chuyển môn này",
-          color: "var(--ink-soft)",
-          onPick: () => startDraft(id, mine.code)
-        })
-      );
+    for (const item of items) {
+      if (item.kind === "busy" || item.kind === "pending" || listed.has(item.id)) continue;
+      if (item.classes.length > 0) {
+        // Placed by FAP but not open for transfer: shown and still checked for clashes.
+        rows.push(
+          h(
+            "div",
+            { class: "subject locked", color: accentOf(item.id), title: "FAP không cho đổi lớp môn này" },
+            h(
+              "div",
+              { class: "subject-main" },
+              h("span", { class: "subject-head" }, h("span", { class: "swatch" }), h("span", { class: "subject-code" }, item.code), icon("lock")),
+              item.name && h("span", { class: "subject-name" }, item.name),
+              h("span", { class: "subject-now" }, [item.label, summaryOf(item.id)].filter(Boolean).join(": ")),
+              h("span", { class: "subject-now none" }, "Không thể đổi lớp")
+            )
+          )
+        );
+      } else if (state.lastScanTime) {
+        // Saved earlier this term, but FAP no longer lets the student move out of it.
+        rows.push(
+          subjectRow({
+            id: item.id,
+            code: item.code,
+            name: "FAP không còn cho chuyển môn này",
+            color: "var(--ink-soft)",
+            onPick: () => startDraft(item.id, item.code)
+          })
+        );
+      }
     }
+    const subjectCount = rows.length;
 
     if (state.selectedTermId) {
       rows.push(
@@ -1174,21 +1563,78 @@
     }
 
     ui.subjects.replaceChildren(
-      h("h3", { class: "area-title" }, "Môn học", h("span", {}, state.subjects.length)),
+      h("h3", { class: "area-title" }, "Môn học", h("span", {}, subjectCount)),
       h("div", { class: "subject-list" }, rows)
     );
   }
 
-  function subjectRow({ id, code, name, color, side, pending, onPick }) {
-    const mine = myClasses()[id];
+  /** Colour of a subject in the list and in the week table. */
+  function accentOf(id) {
+    const subj = state.subjects.find((s) => s.subjectId === id);
+    if (subj) return subj.accent;
+    if (id === BUSY_ID) return "var(--ink-soft)";
+    const others = schedule().filter((item) => item.kind === "attendance" && !item.transferable);
+    const index = others.findIndex((item) => item.id === id);
+    return index < 0 ? "var(--ink-soft)" : getSubjectAccent(state.subjects.length + index);
+  }
+
+  function subjectRow({ id, code, name, color, openCount, onPick }) {
+    const item = currentItem(id);
+    const pending = pendingItem(id);
     const isOn = state.draft ? state.draft.id === id : state.activeSubjectId === id;
     const canSwitch = state.subjects.some((s) => s.subjectId === id);
+    const syncing = state.enrollment.status === "loading" && id !== BUSY_ID;
 
-    let now = "Chưa đặt lịch hiện tại";
-    if (mine) {
-      const when = Core.formatSessionsSummary(mine.sessions);
-      now = mine.label ? `${mine.label}: ${when}` : when;
-      if (pending) now += " (đã gửi đơn, chờ FAP cập nhật)";
+    let now = syncing ? "Đang đồng bộ lịch đã xếp…" : "Chưa đặt lịch hiện tại";
+    if (item) {
+      const when = summaryOf(id);
+      now = item.label ? `${item.label}: ${when}` : when;
+    }
+
+    const links = [];
+    if (canSwitch && isOn && !state.draft) {
+      links.push(
+        h(
+          "button",
+          { type: "button", class: "link", "data-fk": `edit-${id}`, onclick: () => startDraft(id, code) },
+          icon("calendar"), item ? "Sửa lịch hiện tại" : "Thêm lịch hiện tại"
+        )
+      );
+      // Both an official and a hand-made schedule exist: the student picks.
+      if (item && item.classes.length > 0 && item.manual) {
+        links.push(
+          h(
+            "button",
+            {
+              type: "button",
+              class: "link",
+              "data-fk": `source-${id}`,
+              onclick: () => {
+                saveMyClass(item.manualKey, { ...item.manual, override: !item.useManual });
+                render();
+              }
+            },
+            item.useManual ? "Dùng lịch FAP đã xếp" : "Dùng lịch tự nhập"
+          )
+        );
+      }
+      if (pending) {
+        links.push(
+          h(
+            "button",
+            {
+              type: "button",
+              class: "link",
+              "data-fk": `forget-${id}`,
+              onclick: () => {
+                saveMyClass(pending.id, null);
+                render();
+              }
+            },
+            "Bỏ theo dõi đơn đã gửi"
+          )
+        );
+      }
     }
 
     return h(
@@ -1204,29 +1650,13 @@
           disabled: Boolean(state.draft) || state.isSubmitting,
           onclick: onPick
         },
-        h(
-          "span",
-          { class: "subject-head" },
-          h("span", { class: "swatch" }),
-          h("span", { class: "subject-code" }, code),
-          side && h("span", { class: "subject-open", title: side + " còn chỗ" }, side)
-        ),
+        h("span", { class: "subject-head" }, h("span", { class: "swatch" }), h("span", { class: "subject-code" }, code)),
         h("span", { class: "subject-name" }, name),
-        (mine || (!isOn && canSwitch)) && h("span", { class: `subject-now${mine ? "" : " none"}` }, now)
+        (item || (!isOn && canSwitch)) && h("span", { class: `subject-now${item ? "" : " none"}` }, now),
+        pending && h("span", { class: "subject-now wait" }, `Đã gửi đơn sang ${pending.label}, chờ FAP xác nhận`),
+        typeof openCount === "number" && h("span", { class: "subject-open" }, `${openCount} lớp có thể đổi`)
       ),
-      canSwitch &&
-        isOn &&
-        !state.draft &&
-        h(
-          "button",
-          {
-            type: "button",
-            class: "link",
-            "data-fk": `edit-${id}`,
-            onclick: () => startDraft(id, code)
-          },
-          icon("calendar"), mine ? "Sửa lịch hiện tại" : "Thêm lịch hiện tại"
-        )
+      links
     );
   }
 
@@ -1241,9 +1671,11 @@
     const axes = weekAxes();
     const subj = activeSubject();
     const draft = state.draft;
+    const view = currentView();
 
     const previewKey = state.hoverKey || state.selectedKey;
     const preview = draft ? null : state.courseEntries.find((e) => e.uniqueKey === previewKey) || null;
+    const hovering = Boolean(preview) && previewKey !== state.selectedKey;
 
     // How many open classes of this subject meet in each cell, under the current filters.
     const counts = new Map();
@@ -1258,11 +1690,14 @@
       }
     }
 
-    const mineSessions = weekSessions(draft ? draft.id : null);
-    const colorOf = (id) => {
-      const found = state.subjects.find((s) => s.subjectId === id);
-      return found ? found.accent : "var(--ink-soft)";
-    };
+    // Sessions without dates (manual, busy, classes on offer) show in every view.
+    const inView = (s) =>
+      !view.range || !s.dates || s.dates.some((d) => d >= view.range.from && d <= view.range.to);
+    const mineSessions = weekSessions(draft ? draft.id : null).filter(
+      (s) => inView(s) && !(preview && s.kind === "pending" && s.courseId === preview.courseId)
+    );
+    // The week as it would look after the transfer; the stored schedule is untouched.
+    const after = preview ? Core.buildPreviewSchedule(mineSessions, preview.subjectId, preview) : [];
 
     const bodyRows = axes.slots.map((slot) =>
       h(
@@ -1272,41 +1707,74 @@
         axes.days.map((day) => {
           const key = Core.cellKey(day, slot);
           const here = mineSessions.filter((s) => s.day === day && s.slot === slot);
-          const incoming = preview
-            ? preview.sessions.find((s) => s.day === day && s.slot === slot)
-            : null;
-          const clash =
-            incoming &&
-            mineSessions.some((s) => s.id !== preview.subjectId && Core.sessionsOverlap(s, incoming));
+          const incoming = after.find((s) => s.incoming && s.day === day && s.slot === slot) || null;
+          const hits = incoming
+            ? after.map((s) => (s.incoming ? null : Core.overlapInfo(s, incoming))).filter(Boolean)
+            : [];
+          const sure = hits.some((hit) => hit.certain);
           // Only worth the space when it differs from the time in the row label.
           const oddTime = (s) => {
             const time = Core.formatTime(s.time);
             return time && time !== axes.slotTimes[slot] ? h("span", {}, time) : null;
           };
 
-          const blocks = here.map((s) =>
-            h(
+          const blocks = here.map((s) => {
+            const blockKey = [s.id, s.kind, key, s.time, s.label].join("|");
+            const open = state.openBlock === blockKey;
+            const rooms = s.rooms && s.rooms.length > 1 ? s.rooms.join(", ") : s.room;
+            const more = [
+              `${dayName(day)}, ${Core.formatTime(s.time) || `slot ${slot}`}`,
+              rooms && `Phòng ${rooms}`,
+              s.lecturer && `GV ${s.lecturer}`,
+              s.dates && `${s.dates.length} buổi, ${spanText(s.dates)}/${s.dates[0].slice(0, 4)}`,
+              KIND_LABEL[s.kind]
+            ].filter(Boolean);
+            const toggle = () => {
+              state.openBlock = open ? null : blockKey;
+              render();
+            };
+            return h(
               "div",
               {
-                class: `block${preview && s.id === preview.subjectId ? " leaving" : ""}`,
-                color: colorOf(s.id),
-                title: [s.code, s.label, s.room].filter(Boolean).join(", ")
+                class: `block ${s.kind}${preview && s.id === preview.subjectId ? " leaving" : ""}${open ? " open" : ""}`,
+                color: accentOf(s.id),
+                title: [s.code, s.label, ...more].filter(Boolean).join("\n"),
+                role: "button",
+                tabindex: "0",
+                "aria-expanded": String(open),
+                "data-fk": `block-${blockKey}`,
+                onclick: toggle,
+                onkeydown: (e) => {
+                  if (e.key !== "Enter" && e.key !== " ") return;
+                  e.preventDefault();
+                  toggle();
+                }
               },
               h("b", {}, s.code),
               s.label && h("span", {}, s.label),
               oddTime(s),
-              s.room && h("span", {}, s.room)
-            )
-          );
+              s.room && h("span", {}, s.room),
+              // The block's dates tell two classes in one slot but different periods apart.
+              view.mode !== "week" && s.dates && h("span", { class: "when" }, spanText(s.dates)),
+              s.kind === "pending" && h("span", { class: "when" }, "Chờ xác nhận"),
+              open && more.map((line) => h("span", { class: "more" }, line))
+            );
+          });
           if (incoming) {
             blocks.push(
               h(
                 "div",
-                { class: `block incoming${clash ? " clash" : ""}` },
+                {
+                  class: `block incoming${hovering ? " hover" : ""}${sure ? " clash" : hits.length > 0 ? " maybe" : ""}`
+                },
                 h("b", {}, preview.subjectCode),
                 h("span", {}, preview.classShortName),
                 oddTime(incoming),
-                clash ? h("span", {}, "Trùng giờ") : incoming.room && h("span", {}, incoming.room)
+                sure
+                  ? h("span", {}, "Trùng giờ")
+                  : hits.length > 0
+                    ? h("span", {}, "Có thể trùng")
+                    : incoming.room && h("span", {}, incoming.room)
               )
             );
           }
@@ -1353,39 +1821,154 @@
       )
     );
 
+    const legend = [
+      ["attendance", "Lịch hiện tại"],
+      ["incoming", "Lớp đang chọn"],
+      ["incoming hover", "Đang xem thử"],
+      ["incoming clash", "Trùng lịch"],
+      ["busy", "Giờ bận"],
+      ["pending", "Chờ xác nhận"]
+    ];
+
     const scrollLeft = ui.week.querySelector(".calendar")?.scrollLeft || 0;
     ui.week.replaceChildren(
-      draft ? draftHead(draft) : weekHead(subj, preview),
-      h("div", { class: "calendar" }, h(
-        "table",
-        {},
-        h(
-          "thead",
+      ...[
+        draft ? draftHead(draft) : weekHead(subj, preview),
+        !draft && syncLine(),
+        !draft && viewBar(view),
+        h("div", { class: "calendar" }, h(
+          "table",
           {},
           h(
-            "tr",
+            "thead",
             {},
-            h("th", { class: "slot-col" }, icon("time")),
-            axes.days.map((d) => h("th", { scope: "col" }, d.replace(/^T(\d)$/, "Thứ $1")))
-          )
-        ),
-        h("tbody", {}, bodyRows)
-      ))
+            h(
+              "tr",
+              {},
+              h("th", { class: "slot-col" }, icon("time")),
+              axes.days.map((d, i) =>
+                h("th", { scope: "col" }, dayName(d), view.mode === "week" && h("small", {}, dm(Att.addDays(view.range.from, i))))
+              )
+            )
+          ),
+          h("tbody", {}, bodyRows)
+        )),
+        h(
+          "div",
+          { class: "legend", "aria-hidden": "true" },
+          legend.map(([cls, text]) => h("span", {}, h("i", { class: `block ${cls}` }), text))
+        )
+      ].filter(Boolean)
     );
     if (scrollLeft) ui.week.querySelector(".calendar").scrollLeft = scrollLeft;
   }
 
+  /** State of the sync with /Report/Attendance. An error is never shown as "all clear". */
+  function syncLine() {
+    const e = state.enrollment;
+    if (e.termId !== state.selectedTermId || e.status === "idle") return null;
+    const at = e.fetchedAt
+      ? new Date(e.fetchedAt).toLocaleTimeString("vi-VN", { hour12: false, hour: "2-digit", minute: "2-digit" })
+      : "";
+
+    let tone = "";
+    let text = `Đã đồng bộ ${e.classes.length} lớp đã xếp từ FAP lúc ${at}.`;
+    if (e.status === "loading") {
+      text = "Đang đồng bộ lịch đã xếp từ FAP…";
+    } else if (e.status === "error") {
+      tone = " bad";
+      text = `Không đồng bộ được lịch đã xếp: ${e.error} ${
+        e.classes.length > 0 ? `Đang hiện dữ liệu lưu lúc ${at}.` : "Chưa thể xác nhận trùng lịch."
+      }`;
+    } else if (e.status === "partial") {
+      tone = " warn";
+      text = `Chưa tải được lịch ${e.failed.join(", ")}. Các môn khác vẫn dùng bình thường.`;
+    } else if (e.status === "empty") {
+      text = "FAP chưa xếp lớp cho bạn trong học kỳ này.";
+    }
+
+    return h(
+      "p",
+      { class: `sync${tone}`, role: "status" },
+      text,
+      (e.status === "error" || e.status === "partial") &&
+        h(
+          "button",
+          {
+            type: "button",
+            class: "link",
+            "data-fk": "sync-retry",
+            onclick: () => syncEnrolledClasses(state.selectedTermId, state.selectedTermLabel, { force: true })
+          },
+          "Thử lại"
+        )
+    );
+  }
+
+  /** Whole term, one study period, or week by week. Only when FAP gave real dates. */
+  function viewBar(view) {
+    if (!view.first) return null;
+    const chip = (fk, text, on, change, attrs) =>
+      h(
+        "button",
+        {
+          type: "button",
+          class: "chip",
+          "data-fk": fk,
+          "aria-pressed": on === null ? null : String(on),
+          ...attrs,
+          onclick: () => {
+            Object.assign(state.view, change);
+            render();
+          }
+        },
+        text
+      );
+
+    const week = view.mode === "week" ? view.range : null;
+    return h(
+      "div",
+      { class: "view-bar" },
+      chip("view-term", "Cả kỳ", view.mode === "term", { mode: "term" }),
+      view.phases.map((p, i) =>
+        chip(
+          `view-phase-${i}`,
+          `Giai đoạn ${i + 1} · ${dm(p.from)} – ${dm(p.to)}`,
+          view.mode === "phase" && state.view.phase === i,
+          { mode: "phase", phase: i }
+        )
+      ),
+      chip("view-week", "Theo tuần", view.mode === "week", { mode: "week" }),
+      week && [
+        chip("view-prev", icon("prev"), null, { week: Att.addDays(week.from, -7) }, {
+          "aria-label": "Tuần trước",
+          disabled: week.from <= view.first
+        }),
+        h("span", { class: "view-week" }, `${dm(week.from)} – ${dmy(week.to)}`),
+        chip("view-next", icon("next"), null, { week: Att.addDays(week.from, 7) }, {
+          "aria-label": "Tuần sau",
+          disabled: week.from >= view.last
+        })
+      ]
+    );
+  }
+
   function weekHead(subj, preview) {
-    const hint = preview
-      ? `Xem thử · ${preview.subjectCode} · ${preview.classShortName}`
-      : subj && !myClasses()[subj.subjectId]
-        ? `Thêm lịch ${subj.subjectCode} để so sánh với lớp mới.`
-        : "Chọn số lớp trong ô để lọc theo giờ học.";
+    const missing = subj && !currentItem(subj.subjectId) && state.enrollment.status !== "loading";
+    let hint = missing
+      ? `Thêm lịch ${subj.subjectCode} để so sánh với lớp mới.`
+      : "Chọn số lớp trong ô để lọc theo giờ học.";
+    let tone = "";
+    if (preview) {
+      const note = optionNote(Core.rankOptions([preview], weekSessions(preview.subjectId))[0]);
+      hint = `Xem thử ${preview.subjectCode} ${preview.classShortName}. ${note ? note[1] : ""}`;
+      tone = `preview ${note ? note[0] : ""}`;
+    }
     return h(
       "div",
       { class: "week-head" },
-      h("div", {}, h("h3", {}, "Lịch học trong tuần"), h("p", { class: preview ? "preview" : "" }, hint)),
-      subj && !myClasses()[subj.subjectId] && h(
+      h("div", {}, h("h3", {}, "Lịch học trong tuần"), h("p", { class: tone }, hint)),
+      missing && h(
         "button",
         {
           type: "button",
@@ -1568,34 +2151,55 @@
   }
 
   function clashName(clash) {
-    return clash.code === BUSY_CODE ? "giờ bận" : clash.code;
+    if (clash.code === BUSY_CODE) return "giờ bận";
+    return clash.kind === "pending" ? `${clash.code} (lớp chờ xác nhận)` : clash.code;
   }
 
   function clashNames(clashes) {
     return Array.from(new Set(clashes.map(clashName)));
   }
 
+  /** "MLN131 vào Thứ 2, 15:20 - 17:40, ngày 04/01/2027" */
+  function clashText(clash) {
+    const when = `${dayName(clash.day)}, ${Core.formatTime(clash.time) || `slot ${clash.slot}`}`;
+    let tail = "";
+    if (clash.date) tail = `, ngày ${dmy(clash.date)}`;
+    else if (clash.dates && clash.dates.length > 0) tail = ` (học ${spanText(clash.dates)})`;
+    return `${clashName(clash)} vào ${when}${tail}`;
+  }
+
+  /** True only when every placed class and its dates came through from FAP. */
+  function enrollmentComplete() {
+    const classes = officialClasses();
+    return state.enrollment.status === "ok" && classes.every((c) => c.sessions.length > 0);
+  }
+
   function optionNote(option) {
     const { entry, clashes, studyDays } = option;
-    if (isPending(entry)) return ["good", "Đã gửi đơn, chờ FAP cập nhật"];
+    if (isPending(entry)) return ["good", "Đã gửi đơn, chờ FAP xác nhận"];
     if (entry.sessions.length === 0) return ["", "FAP chưa ghi thứ và slot của lớp này"];
-    if (clashes.length > 0) {
-      const parts = clashNames(clashes).map((name) => {
-        const times = clashes.filter((c) => clashName(c) === name);
-        return `${name} (${Core.formatSessionsSummary(times)})`;
-      });
-      return ["bad", `Trùng ${parts.join(", ")}`];
+
+    const sure = clashes.filter((c) => c.certain);
+    if (sure.length > 0) return ["bad", `Trùng ${sure.map(clashText).join("; ")}.`];
+    // The class on offer or the other side has no dates, so the block is unknown.
+    if (clashes.length > 0) return ["warn", `Có khả năng trùng ${clashes.map(clashText).join("; ")}.`];
+
+    const official = officialClasses();
+    const status = state.enrollment.termId === state.selectedTermId ? state.enrollment.status : "idle";
+    if (official.length > 0 || status !== "idle") {
+      if (status !== "empty" && !enrollmentComplete()) return ["", "Chưa đủ dữ liệu để xác nhận trùng lịch."];
+      if (official.length > 0) return ["good", "Không trùng lịch với các môn đã xếp."];
     }
     if (weekSessions(entry.subjectId).length === 0) return null;
 
-    // Counting days only means something once every other subject has its hours set.
-    const mineById = myClasses();
-    if (state.subjects.some((s) => s.subjectId !== entry.subjectId && !mineById[s.subjectId])) {
+    // Hand-entered weeks only: counting days means something once every other
+    // subject has its hours set.
+    if (state.subjects.some((s) => s.subjectId !== entry.subjectId && !currentItem(s.subjectId))) {
       return ["good", "Không trùng lịch đã nhập"];
     }
 
     let text = `Không trùng lịch, đến trường ${studyDays} ngày/tuần`;
-    if (myClasses()[entry.subjectId]) {
+    if (currentItem(entry.subjectId)) {
       const today = new Set(weekSessions(null).filter((s) => s.isClass).map((s) => s.day)).size;
       if (studyDays < today) return ["good", `${text} (bớt ${today - studyDays})`];
       if (studyDays > today) text += ` (thêm ${studyDays - today})`;
@@ -1697,8 +2301,10 @@
                 label: entry.classShortName,
                 courseId: entry.courseId,
                 sessions: entry.sessions,
-                source: "manual"
+                source: "manual",
+                override: true
               });
+              saveMyClass(PENDING_PREFIX + entry.subjectId, null);
               state.selectedKey = null;
               render();
             }
@@ -1710,8 +2316,9 @@
 
   function confirmBox(option) {
     const { entry, clashes } = option;
-    const mine = myClasses()[entry.subjectId];
+    const mine = currentItem(entry.subjectId);
     const from = mine && mine.label && !isMyClass(entry) ? ` từ ${mine.label}` : "";
+    const sure = clashes.some((c) => c.certain);
     return h(
       "div",
       { class: "option-more", tabindex: "-1", role: "group", "aria-label": "Xác nhận gửi đơn" },
@@ -1719,8 +2326,8 @@
       clashes.length > 0 &&
         h(
           "p",
-          { class: "option-note bad" },
-          `Lớp này trùng với ${clashNames(clashes).join(", ")}.`
+          { class: `option-note ${sure ? "bad" : "warn"}` },
+          `Lớp này ${sure ? "trùng" : "có khả năng trùng"} với ${clashNames(clashes).join(", ")}.`
         ),
       entry.isFull && h("p", {}, "Lớp đang đầy. Nếu vừa có chỗ trống, đơn sẽ được gửi ngay."),
       h("p", { class: "hint" }, `Lý do trong đơn: ${(state.reasonText || "").trim() || DEFAULT_REASON}`),
@@ -1763,6 +2370,9 @@
     render();
     if (!state.lastScanTime && !state.isScanning) {
       scanAllTransferableClasses();
+    } else if (state.lastScanTime) {
+      // Reopened later: refetches only when the cached classes have expired.
+      syncEnrolledClasses(state.selectedTermId, state.selectedTermLabel);
     }
   }
 
@@ -1797,6 +2407,16 @@
     for (const key of ["knownCoursesByTerm", "myClassesByTerm"]) {
       const value = saved[STORAGE_KEYS[key]];
       if (value && typeof value === "object") state[key] = value;
+    }
+    // Up to 1.1.5 a sent request replaced the current class right away. It is a
+    // pending request until Attendance confirms it.
+    for (const term of Object.values(state.myClassesByTerm)) {
+      for (const [id, mine] of Object.entries(term || {})) {
+        if (mine && mine.source === "transfer" && !id.startsWith(PENDING_PREFIX)) {
+          term[PENDING_PREFIX + id] = mine;
+          delete term[id];
+        }
+      }
     }
 
     ensureUi();

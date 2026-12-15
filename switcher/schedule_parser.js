@@ -126,17 +126,18 @@
       const room = roomMatch ? roomMatch[1].trim() : "";
       const lecturer = lectureMatch ? lectureMatch[1].trim() : "";
 
-      const dedupKey = `${day}_S${slot}_${room}`;
+      // A line that names a date is one real meeting, not the weekly pattern.
+      const dateMatch = line.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/);
+      const date = dateMatch
+        ? `${dateMatch[3]}-${dateMatch[2].padStart(2, "0")}-${dateMatch[1].padStart(2, "0")}`
+        : "";
+
+      const dedupKey = `${day}_S${slot}_${room}_${date}`;
       if (!seenKeys.has(dedupKey)) {
         seenKeys.add(dedupKey);
-        sessions.push({
-          day,
-          slot,
-          time,
-          room,
-          lecturer,
-          raw: line
-        });
+        const session = { day, slot, time, room, lecturer, raw: line };
+        if (date) session.date = date;
+        sessions.push(session);
       }
     }
 
@@ -171,12 +172,141 @@
     return m ? [m[1] * 60 + Number(m[2]), m[3] * 60 + Number(m[4])] : null;
   }
 
-  function sessionsOverlap(a, b) {
-    if (a.day !== b.day) return false;
+  const WEEKDAY_INDEX = { CN: 0, T2: 1, T3: 2, T4: 3, T5: 4, T6: 5, T7: 6 };
+
+  /** The real dates a session meets on, when known. */
+  function sessionDates(session) {
+    if (Array.isArray(session.dates)) return session.dates;
+    return session.date ? [session.date] : null;
+  }
+
+  /** First and last day a session can meet on, from its dates or a from/to range. */
+  function sessionSpan(session) {
+    const dates = sessionDates(session);
+    if (dates && dates.length > 0) {
+      const sorted = [...dates].sort();
+      return { from: sorted[0], to: sorted[sorted.length - 1] };
+    }
+    return session.from && session.to ? { from: session.from, to: session.to } : null;
+  }
+
+  function firstWeekdayFrom(iso, day) {
+    const start = new Date(`${iso}T00:00:00Z`);
+    const ahead = (WEEKDAY_INDEX[day] - start.getUTCDay() + 7) % 7;
+    return new Date(start.getTime() + ahead * 86400000).toISOString().slice(0, 10);
+  }
+
+  /**
+   * null when two sessions cannot meet at the same moment, otherwise
+   * { certain, date }. FPT runs several blocks in one term, so the same weekday
+   * and hour only clash when a real date is shared:
+   *   - both list their dates: a common date is needed
+   *   - dates or from/to ranges: the ranges must share a day of that weekday
+   *   - personal busy hours repeat every week, so they always count
+   *   - a class without any date information is compared by week only and the
+   *     result is "possible" (certain: false), never a confirmed clash
+   */
+  function overlapInfo(a, b) {
+    if (a.day !== b.day) return null;
     const x = sessionRange(a);
     const y = sessionRange(b);
-    if (!x || !y) return a.slot === b.slot;
-    return x[0] < y[1] && y[0] < x[1];
+    if (x && y ? !(x[0] < y[1] && y[0] < x[1]) : a.slot !== b.slot) return null;
+
+    const datesA = sessionDates(a);
+    const datesB = sessionDates(b);
+    if (datesA && datesB) {
+      const common = datesA.find((d) => datesB.includes(d));
+      return common ? { certain: true, date: common } : null;
+    }
+
+    if (a.isClass === false || b.isClass === false) return { certain: true, date: "" };
+
+    const spanA = sessionSpan(a);
+    const spanB = sessionSpan(b);
+    if (spanA && spanB) {
+      const from = spanA.from > spanB.from ? spanA.from : spanB.from;
+      const to = spanA.to < spanB.to ? spanA.to : spanB.to;
+      if (from > to) return null;
+      const known = datesA || datesB;
+      const date = known ? known.find((d) => d >= from && d <= to) : firstWeekdayFrom(from, a.day);
+      return date && date <= to ? { certain: true, date } : null;
+    }
+
+    return { certain: false, date: "" };
+  }
+
+  function sessionsOverlap(a, b) {
+    return overlapInfo(a, b) !== null;
+  }
+
+  /**
+   * Which slot of the timetable a time belongs to: the slot it shares the most
+   * minutes with, or the one starting closest. slotTimes: { slot: "7:30 - 9:50" }.
+   */
+  function inferSlot(time, slotTimes) {
+    const range = sessionRange({ time });
+    if (!range) return null;
+    let best = null;
+    let bestScore = -Infinity;
+    for (const [slot, slotTime] of Object.entries(slotTimes || DEFAULT_SLOT_TIMES)) {
+      const r = sessionRange({ time: slotTime });
+      if (!r) continue;
+      const shared = Math.min(range[1], r[1]) - Math.max(range[0], r[0]);
+      const score = shared > 0 ? shared : -1440 - Math.abs(range[0] - r[0]);
+      if (score > bestScore) {
+        best = Number(slot);
+        bestScore = score;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Clashes between the sessions of one class and everything else in the week.
+   * One entry per class session and clashing subject, the surest one kept:
+   * { day, slot, time, code, kind, certain, date, dates }.
+   */
+  function getScheduleConflicts(sessions, busy) {
+    const conflicts = [];
+    for (const s of sessions) {
+      const byCode = new Map();
+      for (const b of busy) {
+        const hit = overlapInfo(s, b);
+        if (!hit) continue;
+        const known = byCode.get(b.code);
+        if (known && (known.certain || !hit.certain)) continue;
+        byCode.set(b.code, {
+          day: s.day,
+          slot: s.slot,
+          time: s.time || b.time || "",
+          code: b.code,
+          kind: b.kind || "",
+          certain: hit.certain,
+          date: hit.date,
+          dates: sessionDates(b)
+        });
+      }
+      conflicts.push(...byCode.values());
+    }
+    return conflicts;
+  }
+
+  /**
+   * The week as it would be after a transfer: the replaced subject's sessions are
+   * left out, the new class is added (incoming: true). The input is not changed.
+   */
+  function buildPreviewSchedule(current, replacedId, candidate) {
+    return [
+      ...current.filter((s) => s.id !== replacedId),
+      ...candidate.sessions.map((s) => ({
+        ...s,
+        id: replacedId,
+        code: candidate.subjectCode,
+        label: candidate.classShortName,
+        isClass: true,
+        incoming: true
+      }))
+    ];
   }
 
   function sessionPeriod(session) {
@@ -215,10 +345,11 @@
 
   /**
    * Compares class entries with the student's week and orders them best first:
-   * open before full, known hours before unknown, no clash before clash, fewer
+   * open before full, known hours before unknown, no clash before a possible
+   * clash before a confirmed one, fewer
    * days at school before more.
    *
-   * busy: [{ day, slot, time, code, isClass }] - everything the student already has,
+   * busy: [{ day, slot, time, code, isClass, dates? }] - everything the student already has,
    * except the subject being changed.
    */
   function rankOptions(entries, busy) {
@@ -226,20 +357,18 @@
 
     const options = entries.map((entry) => {
       const days = new Set(busyClassDays);
-      const clashes = [];
-      for (const s of entry.sessions) {
-        days.add(s.day);
-        const codes = new Set(busy.filter((b) => sessionsOverlap(s, b)).map((b) => b.code));
-        for (const code of codes) clashes.push({ day: s.day, slot: s.slot, code });
-      }
-      return { entry, clashes, studyDays: days.size };
+      for (const s of entry.sessions) days.add(s.day);
+      return { entry, clashes: getScheduleConflicts(entry.sessions, busy), studyDays: days.size };
     });
+
+    // 0 no clash, 1 possible clash (block unknown), 2 confirmed clash.
+    const clashLevel = (o) => (o.clashes.some((c) => c.certain) ? 2 : Number(o.clashes.length > 0));
 
     return options.sort(
       (a, b) =>
         Number(a.entry.isFull) - Number(b.entry.isFull) ||
         Number(a.entry.sessions.length === 0) - Number(b.entry.sessions.length === 0) ||
-        Number(a.clashes.length > 0) - Number(b.clashes.length > 0) ||
+        clashLevel(a) - clashLevel(b) ||
         a.studyDays - b.studyDays ||
         a.entry.classShortName.localeCompare(b.entry.classShortName, "vi", { numeric: true })
     );
@@ -442,7 +571,12 @@
     formatSessionsSummary,
     cellKey,
     formatTime,
+    sessionRange,
+    overlapInfo,
     sessionsOverlap,
+    inferSlot,
+    getScheduleConflicts,
+    buildPreviewSchedule,
     sessionPeriod,
     buildWeekAxes,
     rankOptions,

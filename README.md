@@ -17,7 +17,9 @@ A Chrome extension that calculates credit-weighted GPA and helps students compar
 
 ## Class changes
 
-On FAP, click **Đổi lớp** in the bottom right or use the extension icon. Select a term and subject. Add your current classes and busy slots to the weekly grid so the panel can flag overlaps. The panel remembers previously available classes and marks them full when they disappear.
+On FAP, click **Đổi lớp** in the bottom right or use the extension icon and select a term. The panel reads the classes FAP has placed you in for that term from `/Report/Attendance` and shows them on the weekly grid, including subjects that cannot be transferred. Clashes are checked on real dates, so two classes in the same slot but in different study blocks do not clash. Classes on offer carry no dates, so an overlap with them is reported as possible rather than confirmed.
+
+You can still add busy slots, or enter a class by hand when FAP has no data. The panel remembers previously available classes and marks them full when they disappear. A sent request stays pending until FAP lists you in the new class.
 
 Review the reason in settings, click **Chuyển**, then **Gửi đơn** to submit. The extension rechecks availability before sending. Check **Xem đơn** on FAP for the official result.
 
