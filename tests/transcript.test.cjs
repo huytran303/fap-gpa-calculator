@@ -6,7 +6,7 @@ const { JSDOM } = require("jsdom");
 const source = readFileSync(require.resolve("../content.js"), "utf8");
 const headers = ["STT", "KỲ", "HỌC KỲ", "MÃ MÔN", "TIÊN QUYẾT", "MÔN THAY THẾ", "TÊN MÔN", "TÍN CHỈ", "ĐIỂM", "TRẠNG THÁI"];
 const settle = () => new Promise((resolve) => setImmediate(resolve));
-const row = (code, { grade = "-", status = "Đang học", credit = "3", passed = false } = {}) =>
+const row = (code, { grade = "-", passed = false, status = passed ? "Đạt" : "Đang học", credit = "3" } = {}) =>
   `<tr><td>1</td><td>1</td><td>Fall2026</td><td>${code}</td><td>-</td><td>-</td><td>Course ${code}</td><td>${credit}</td><td>${grade}</td><td><span class="${passed ? "bg-success" : "bg-info"}">${status}</span></td></tr>`;
 const sheet = (body, labels = headers) => `<div class="card"><table class="fap-sheet"><thead><tr>${labels.map((label) => `<th>${label}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table></div>`;
 
